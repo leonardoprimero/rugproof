@@ -112,7 +112,7 @@ fn is_team_lock(
     when output.datum is {
       InlineDatum(data) ->
         if data
-        is VestingDatum { vesting, start_time, end_time, .. }: VestingDatum {
+        is VestingDatum { vesting, start_time, end_time, recovery_time, .. }: VestingDatum {
           when vesting is {
             // The schedule covers the launched token and nothing else, and the
             // output holds exactly what the schedule releases: less would block
@@ -126,6 +126,13 @@ fn is_team_lock(
                 start_time >= valid_until,
                 // ...and lasts at least the minimum duration.
                 end_time - start_time >= min_vesting_ms,
+                // Whatever floors the policy was deployed with, the lock is one
+                // the vesting contract can actually pay out: something is
+                // locked, the schedule has a length, and the locker can only
+                // recover what is left after it ends.
+                locked > 0,
+                end_time > start_time,
+                recovery_time > end_time,
               }
             _ -> False
           }
@@ -257,13 +264,21 @@ fn launch_tx(outputs: List<Output>) -> Transaction {
 }
 
 fn run(tx: Transaction) -> Bool {
+  run_with_floors(tx, test_min_locked_bps, test_min_vesting_ms)
+}
+
+fn run_with_floors(
+  tx: Transaction,
+  min_locked_bps: Int,
+  min_vesting_ms: Int,
+) -> Bool {
   let redeemer: Data = Void
   launch.mint(
     test_settings_policy,
     test_settings_token_name,
     test_vesting_hash,
-    test_min_locked_bps,
-    test_min_vesting_ms,
+    min_locked_bps,
+    min_vesting_ms,
     mock_output_reference(0),
     redeemer,
     test_policy_id,
@@ -429,5 +444,81 @@ test fail_launch_with_fee_to_another_address() fail {
     ..fee_output(),
     address: address.from_verification_key(test_team_key),
   }
+  run(launch_tx([minimal_lock(), fee]))
+}
+
+// The lock must be claimable whatever floors the policy was deployed with.
+
+test fail_launch_with_empty_lock_even_without_share_floor() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(0),
+    0,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run_with_floors(launch_tx([lock, fee_output()]), 0, test_min_vesting_ms)
+}
+
+test fail_launch_with_zero_length_vesting_even_without_duration_floor() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(200_000),
+    200_000,
+    test_valid_until,
+    test_valid_until,
+  )
+  run_with_floors(launch_tx([lock, fee_output()]), test_min_locked_bps, 0)
+}
+
+test fail_launch_with_recovery_not_after_vesting_ends() fail {
+  let end = test_valid_until + test_min_vesting_ms
+  let lock = Output {
+    ..minimal_lock(),
+    datum: InlineDatum(
+      VestingDatum {
+        beneficiary: VerificationKey(test_team_key),
+        locker: VerificationKey(test_team_key),
+        vesting: bundle(200_000),
+        start_time: test_valid_until,
+        end_time: end,
+        recovery_time: end,
+      },
+    ),
+  }
+  run(launch_tx([lock, fee_output()]))
+}
+
+test fail_launch_with_another_policy_scheduled() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    [
+      VestedAsset {
+        policy: test_settings_policy,
+        name: test_token_name,
+        total: 200_000,
+      },
+    ],
+    200_000,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run(launch_tx([lock, fee_output()]))
+}
+
+test fail_launch_with_two_assets_scheduled() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    [VestedAsset { policy: "", name: "", total: 2_000_000 }, ..bundle(200_000)],
+    200_000,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run(launch_tx([lock, fee_output()]))
+}
+
+test fail_launch_with_fee_tagged_for_another_launch() fail {
+  let tag: Data = test_settings_policy
+  let fee = Output { ..fee_output(), datum: InlineDatum(tag) }
   run(launch_tx([minimal_lock(), fee]))
 }

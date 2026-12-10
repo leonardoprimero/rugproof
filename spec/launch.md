@@ -67,7 +67,9 @@ A mint is accepted only if all of these hold:
    - satisfies `locked * 10_000 >= supply * min_locked_bps`;
    - has `start_time >=` the upper bound of the transaction's validity range,
      which must be finite;
-   - has `end_time - start_time >= min_vesting_ms`.
+   - has `end_time - start_time >= min_vesting_ms`;
+   - has `locked > 0`, `end_time > start_time` and `recovery_time > end_time`,
+     whatever the floors are.
 5. **Fee.** Some output pays at least `launch_fee` lovelace to `treasury`, with
    the policy id as its inline datum.
 
@@ -125,6 +127,10 @@ The vesting contract's own transactions, unchanged.
   the fee and the treasury.
 - **I6 — One fee per launch.** The fee output is tagged with the policy id, so
   when several launches share a transaction each one needs its own payment.
+- **I7 — Claimable lock.** Every accepted lock is one the vesting contract can
+  pay out: a positive quantity, a schedule with a length, and a recovery time
+  after the schedule ends. This holds even for a launchpad deployed with zero
+  floors, so the policy never accepts a lock that could not be claimed.
 
 ## Verifying a token
 
@@ -140,6 +146,10 @@ from the vesting script's UTxOs.
 - **Where the unlocked supply goes.** The policy guarantees the locked share,
   not how the rest is distributed. The verifier shows the launch transaction's
   outputs so holders can see it.
+- **The lock's stake credential and extra value.** The policy does not
+  constrain either. The vesting contract keeps every continuation at the same
+  full address, and value beyond the scheduled quantity is outside the
+  schedule by definition.
 - **Who the beneficiary is.** Any credential the vesting contract accepts,
   including a multisig or a smart wallet.
 - **The quality of the project.** Rugproof makes one claim checkable; it does
