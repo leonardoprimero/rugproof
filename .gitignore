@@ -31,3 +31,7 @@ plutus.json
 devnet/.yaci-devnet.log
 devnet/logs/
 devnet/yaci-cli.history
+
+# The deployment record `settings-init` saves for the off-chain CLI. The
+# deployed launchpad the web app uses is in frontend/launchpad.json.
+off-chain/launchpad.json

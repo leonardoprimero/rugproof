@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { Claim } from "./Claim";
-import { type Config, KEY_VARIABLE } from "./config";
+import { type Config, DEMETER_KEY_VARIABLE, KEY_VARIABLE } from "./config";
 import { Launch } from "./Launch";
 import { Verify } from "./Verify";
 import type { Wallet } from "./wallet";
@@ -36,9 +36,10 @@ export function App({ config }: { config: Config }) {
       <main>
         {provider === null && (
           <p className="verdict warn">
-            This app needs a Blockfrost project id for {config.network} to read the chain. Set{" "}
-            <code>{KEY_VARIABLE}</code> to it (see the README) and run <code>just frontend</code>{" "}
-            again.
+            This app needs a provider key for {config.network} to read the chain. Set{" "}
+            <code>{KEY_VARIABLE}</code> to a Blockfrost project id, or{" "}
+            <code>{DEMETER_KEY_VARIABLE}</code> to a Demeter Blockfrost API key (see the README),
+            and run <code>just frontend</code> again.
           </p>
         )}
         {launchpad === null && (

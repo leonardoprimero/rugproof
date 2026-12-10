@@ -1,4 +1,17 @@
 {
   "network": "preprod",
-  "deployment": null
+  "deployment": {
+    "settings": {
+      "seedUtxo": {
+        "txHash": "507089404b12514a2e46988215f285ef20f3c22a98c537be800804f9be37401e",
+        "outputIndex": 0
+      },
+      "authKeyHash": "e0511f20b3bcbc55c37eef8df25c8ee0753383789b7cad3edd3c0223",
+      "applyDelay": 0
+    },
+    "floors": {
+      "minLockedBps": 2000,
+      "minVestingMs": 15552000000
+    }
+  }
 }

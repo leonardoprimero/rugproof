@@ -26,6 +26,25 @@ For every token whose policy id is a `launch` policy of this launchpad:
 
 It does not vouch for a project or control where the unlocked supply goes; the verifier shows the launch transaction's distribution so holders can judge it.
 
+## Deployed on preprod
+
+The launchpad is live on the Cardano **preprod** testnet, with a 25 ADA launch fee and floors of **20% of the supply locked for at least 180 days**.
+
+| What | Value |
+|---|---|
+| `launch` policy id of the demo token `RUGPROOF` | `59974a2a203161a3907f2cc8be7d922318c8d52026f98aacdcc07829` |
+| Demo launch transaction (1,000,000 minted, 250,000 locked for 180 days) | [`43f64b3f7039e37731852b127faf163d1165c27af35d9add01b95fda31ef8525`](https://preprod.cardanoscan.io/transaction/43f64b3f7039e37731852b127faf163d1165c27af35d9add01b95fda31ef8525) |
+| Linear vesting script address (contracts-library), where every lock sits | `addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq` |
+| Linear vesting script hash | `22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1` |
+| Settings script address (contracts-library) | `addr_test1wqxanxpgepuw80tk8au9epdpuk0jr5spqhuvl5ha2gw3wpgnduw0l` |
+| Settings NFT policy id | `0dd99828c878e3bd763f785c85a1e59f21d20105f8cfd2fd521d1705` |
+| Settings NFT asset name | `73657474696e6773` (`settings`) |
+| Settings deployment transaction | [`86aa6d880ec0097dbdac5f3f1483c277916fb62d1013437f8efe632332b400f4`](https://preprod.cardanoscan.io/transaction/86aa6d880ec0097dbdac5f3f1483c277916fb62d1013437f8efe632332b400f4) |
+
+`launch` is a parameterised one-shot minting policy, so every launched token has its own policy id: the hash of the `launch` script applied to the launchpad's parameters above, its floors, and the UTxO the launch spends. That is what the verifier recomputes. The launchpad's parameters are in [`frontend/launchpad.json`](frontend/launchpad.json).
+
+To check the demo token yourself, run the [frontend](#frontend) and paste its policy id into **Verify**.
+
 ## Architecture
 
 ```
@@ -107,10 +126,11 @@ It reads the chain through a Blockfrost-compatible API: `assets/policy/{policy_i
 - **Launch**: with a CIP-30 wallet, launch a token: name, supply, locked share and vesting duration, checked against the launchpad's floors before anything is built. Shows the fee.
 - **Claim**: with the wallet that receives a lock, claim what has vested.
 
-It needs a [Blockfrost](https://blockfrost.io) project id for preprod, in the `VITE_BLOCKFROST_PROJECT_ID` environment variable. Export it in your shell or put it in the gitignored `.env.local` at the repository root (`.env.example` lists it); never commit it. The app runs in the browser with no backend, so the key is part of the page it serves: use a key for preprod only. Then, from the repository root:
+It needs a provider key for preprod in one of two environment variables: `VITE_BLOCKFROST_PROJECT_ID`, a [Blockfrost](https://blockfrost.io) project id, or `VITE_DEMETER_API_KEY`, the API key of a [Demeter](https://demeter.run) Blockfrost port on `cardano-preprod`. Export it in your shell or put it in the gitignored `.env.local` at the repository root (`.env.example` lists it); never commit it. The app runs in the browser with no backend, so the key is part of the page it serves: use a key for preprod only. Then, from the repository root:
 
 ```bash
 export VITE_BLOCKFROST_PROJECT_ID=preprod...   # your Blockfrost preprod project id
+# or: export VITE_DEMETER_API_KEY=...         # your Demeter Blockfrost API key for preprod
 just frontend                                 # serves http://localhost:4173
 ```
 
