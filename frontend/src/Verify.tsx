@@ -1,0 +1,166 @@
+import { type FormEvent, useState } from "react";
+import { type LaunchReport, verifyLaunch } from "rugproof-off-chain";
+import type { BlockfrostProvider } from "@meshsdk/core";
+
+import type { Launchpad } from "./config";
+import { amount, date, duration, percent, share, short, tokenName } from "./format";
+import { errorMessage, Floors } from "./common";
+
+type State =
+  | { status: "idle" }
+  | { status: "checking" }
+  | { status: "done"; report: LaunchReport }
+  | { status: "error"; message: string };
+
+export function Verify(props: {
+  provider: BlockfrostProvider;
+  launchpad: Launchpad;
+  policyId: string;
+  onPolicyId: (policyId: string) => void;
+}) {
+  const [state, setState] = useState<State>({ status: "idle" });
+
+  async function check(event: FormEvent) {
+    event.preventDefault();
+    setState({ status: "checking" });
+    try {
+      const report = await verifyLaunch(
+        props.provider,
+        props.launchpad.deployment,
+        props.policyId.trim().toLowerCase(),
+      );
+      setState({ status: "done", report });
+    } catch (err) {
+      setState({ status: "error", message: errorMessage(err) });
+    }
+  }
+
+  return (
+    <section aria-labelledby="verify-title">
+      <h2 id="verify-title">Is the team locked?</h2>
+      <p>
+        Paste a token's policy id to see whether its team can sell its share. No wallet needed.
+      </p>
+      <Floors launchpad={props.launchpad} />
+      <form onSubmit={check} className="row">
+        <label htmlFor="policy-id">Policy id</label>
+        <input
+          id="policy-id"
+          value={props.policyId}
+          onChange={(e) => props.onPolicyId(e.target.value)}
+          placeholder="56 characters, 0-9 and a-f"
+          spellCheck={false}
+          autoComplete="off"
+          required
+        />
+        <button type="submit" disabled={state.status === "checking"}>
+          {state.status === "checking" ? "Checking…" : "Check token"}
+        </button>
+      </form>
+      <div aria-live="polite">
+        {state.status === "error" && <p className="verdict bad">Could not check: {state.message}</p>}
+        {state.status === "done" && <Report report={state.report} launchpad={props.launchpad} />}
+      </div>
+    </section>
+  );
+}
+
+function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launchpad }) {
+  if (!report.launched) {
+    return report.reason === "not-found" ? (
+      <p className="verdict bad">
+        No token has been created under this policy id on {launchpad.network}.
+      </p>
+    ) : (
+      <p className="verdict bad">
+        No. This token was not launched through rugproof, so nothing on the chain guarantees
+        that its team's share is locked.
+      </p>
+    );
+  }
+
+  const { lock, supply } = report;
+  const name = tokenName(report.assetName);
+  return (
+    <>
+      {lock.stillLocked > 0n ? (
+        <p className="verdict good">
+          Yes. {amount(lock.stillLocked)} {name} ({share(lock.stillLocked, supply)} of the supply)
+          stay locked and can't be sold until they vest; the last of them unlock on{" "}
+          {date(lock.endTime)}.
+        </p>
+      ) : (
+        <p className="verdict warn">
+          Not any more. The team's lock fully vested on {date(lock.endTime)}, so the team can now
+          sell all of its share.
+        </p>
+      )}
+
+      <dl className="facts">
+        <dt>Token</dt>
+        <dd>
+          {name}, {amount(supply)} in total, all created at launch. No more can ever be created.
+        </dd>
+        <dt>Locked at launch</dt>
+        <dd>
+          {amount(lock.locked)} ({percent(lock.shareBps)} of the supply)
+        </dd>
+        <dt>Release schedule</dt>
+        <dd>
+          Gradually, from {date(lock.startTime)} to {date(lock.endTime)} (
+          {duration(lock.endTime - lock.startTime)})
+        </dd>
+        <dt>Released so far</dt>
+        <dd>
+          {amount(lock.vested)} ({share(lock.vested, lock.locked)} of the lock)
+        </dd>
+        <dt>Still locked</dt>
+        <dd>{amount(lock.stillLocked)}</dd>
+        <dt>Taken out of the lock</dt>
+        <dd>{amount(lock.withdrawn)}</dd>
+        <dt>Who receives the released tokens</dt>
+        <dd>
+          <code title={lock.beneficiary.hash}>{short(lock.beneficiary.hash)}</code> (
+          {lock.beneficiary.kind === "key" ? "a wallet key" : "a script"})
+        </dd>
+        <dt>Launch transaction</dt>
+        <dd>
+          <code title={report.mintTxHash}>{short(report.mintTxHash)}</code>
+        </dd>
+      </dl>
+
+      <h3>Where the rest of the supply went at launch</h3>
+      {report.distribution.length === 0 ? (
+        <p>Nowhere else: the whole supply was locked.</p>
+      ) : (
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Address</th>
+              <th scope="col">Amount</th>
+              <th scope="col">Share</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.distribution.map((h, i) => (
+              <tr key={i}>
+                <td>
+                  <code title={h.address}>{short(h.address)}</code>
+                </td>
+                <td>{amount(h.quantity)}</td>
+                <td>{share(h.quantity, supply)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      <p className="note">
+        Read from the chain at {date(report.now)}. The policy id is the proof: rugproof's launch
+        rule only creates a token when its team's share is locked in the same transaction, and
+        the policy id can be recomputed from that transaction. Rugproof checks the lock; it does
+        not vouch for the project.
+      </p>
+    </>
+  );
+}

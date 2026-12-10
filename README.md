@@ -11,6 +11,7 @@ rugproof/
 ├── on-chain/                   # Aiken
 ├── off-chain/                  # MeshJS (TypeScript)
 ├── devnet/                     # Yaci DevKit (TypeScript)
+├── frontend/                   # Web app: Verify, Launch, Claim (Vite + React)
 ├── blueprint/                  # CIP-57 Plutus blueprint (drop or build plutus.json here)
 ├── spec/                       # Protocol specification (plain Markdown)
 └── README.md
@@ -67,6 +68,31 @@ just -f off-chain/Justfile unpause
 ```
 
 The library is pre-release and not audited: its behavior and script hashes may change between v0.x versions.
+
+## Verifying a token
+
+`verifyLaunch` in the off-chain library ([`off-chain/src/verify.ts`](off-chain/src/verify.ts)) answers, for any policy id, whether the token was launched by this launchpad. It trusts no metadata and no registry: it fetches the transaction that minted the token and recomputes the `launch` policy id from the launchpad's parameters and each of that transaction's inputs. Only a match proves the token was created under the policy, and so that its team's share was locked in the same transaction (see [`spec/launch.md`](spec/launch.md)). The report gives the lock (amount, share of the supply, schedule, beneficiary), how much has vested and how much is still locked now, and where the rest of the supply went at launch.
+
+It reads the chain through a Blockfrost-compatible API: `assets/policy/{policy_id}`, `assets/{unit}/history`, `txs/{hash}/utxos`, `addresses/{address}/utxos/{unit}` and `blocks/latest`. The Yaci devnet's indexer serves all of them except `assets/policy/{policy_id}`, so the devnet end-to-end test answers that one from the indexer's `assets/policy/{policy}/history`.
+
+## Frontend
+
+`frontend/` is a single-page app for token holders and launchers, running against preprod:
+
+- **Verify**: paste a policy id and read, in one sentence, whether the team is locked, then the numbers. No wallet needed.
+- **Launch**: with a CIP-30 wallet, launch a token: name, supply, locked share and vesting duration, checked against the launchpad's floors before anything is built. Shows the fee.
+- **Claim**: with the wallet that receives a lock, claim what has vested.
+
+It needs a [Blockfrost](https://blockfrost.io) project id for preprod, in the `VITE_BLOCKFROST_PROJECT_ID` environment variable. Export it in your shell or put it in the gitignored `.env.local` at the repository root (`.env.example` lists it); never commit it. The app runs in the browser with no backend, so the key is part of the page it serves: use a key for preprod only. Then, from the repository root:
+
+```bash
+export VITE_BLOCKFROST_PROJECT_ID=preprod...   # your Blockfrost preprod project id
+just frontend                                 # serves http://localhost:4173
+```
+
+`just frontend` builds the on-chain blueprint and the off-chain library, installs the app's dependencies, builds the app and serves it. Without the key the app says so and which variable to set. The launchpad it uses (network, Settings instance and floors) is in [`frontend/launchpad.json`](frontend/launchpad.json): `network` plus the `deployment` that `just -f off-chain/Justfile settings-init` saves to `off-chain/launchpad.json`, or `null` until the launchpad is deployed on that network, in which case the app shows that state.
+
+Building Mesh for the browser needs Node's built-ins, so [`frontend/vite.config.ts`](frontend/vite.config.ts) adds `vite-plugin-node-polyfills`, and resolves `@meshsdk/core` from the app so the app and the linked off-chain library share one copy.
 
 ## Devnet: Yaci DevKit
 

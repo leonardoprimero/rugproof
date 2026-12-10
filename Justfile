@@ -33,6 +33,14 @@ test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
+# --- Frontend (Vite + React) ---
+# Build the blueprint and the off-chain library, then build and serve the web
+# app at http://localhost:4173 against preprod. Needs VITE_BLOCKFROST_PROJECT_ID
+# (see README.md). Long-running: Ctrl-C to stop.
+frontend: build-on-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · serving · Vite{{NORMAL}}'
+    @just -f frontend/Justfile serve
+
 # --- Aggregate tasks ---
 build: build-on-chain build-off-chain
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
@@ -47,5 +55,6 @@ clean:
     just -f on-chain/Justfile clean
     just -f off-chain/Justfile clean
     just -f devnet/Justfile clean
+    just -f frontend/Justfile clean
     rm -f blueprint/plutus.json
     @echo '{{BOLD + GREEN}}✓ Clean complete{{NORMAL}}'

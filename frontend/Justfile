@@ -1,0 +1,32 @@
+# Frontend — the rugproof web app (Verify, Launch, Claim), for preprod.
+# Part of rugproof
+#
+# A Vite + React single-page app with no backend. It imports the off-chain
+# library from ../off-chain (built into its dist/, with the launch policy from
+# the blueprint bundled in), so building it builds that first. It reads the
+# launchpad from launchpad.json and the provider key from
+# VITE_BLOCKFROST_PROJECT_ID (see ../README.md).
+
+# Install dependencies only when needed: node_modules is missing, or
+# package.json changed since the last install.
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+# Build the off-chain library this app imports.
+_off-chain:
+    @just -f ../off-chain/Justfile build
+
+# Type-check and build the app into dist/.
+build: _off-chain _install
+    @npm run --silent build
+
+# The app has no tests of its own; the verifier it runs is tested in off-chain/.
+test:
+    @echo "No frontend tests: the verifier it runs is tested in off-chain/."
+
+# Build the app and serve it at http://localhost:4173 (Ctrl-C to stop).
+serve: build
+    npm run preview
+
+clean:
+    @rm -rf node_modules dist
