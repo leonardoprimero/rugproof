@@ -139,7 +139,14 @@ registry: take the transaction that minted the token, and for each of its
 inputs apply the launchpad's published parameters and that input's reference to
 the `launch` script. If one of the resulting hashes equals the policy id, the
 token was launched under those floors. The lock and its schedule are then read
-from the vesting script's UTxOs.
+from that transaction's output at the vesting script, and what is left of the
+lock from the vesting script's current UTxOs at the same address and with the
+same datum.
+
+A policy id is not a `launch` policy when nothing was minted under it, when
+more than one asset name or more than one mint or burn exists under it (a
+launch mints one asset name, once), or when no input of its mint transaction
+recomputes it.
 
 ## Out of scope
 
@@ -161,8 +168,10 @@ from the vesting script's UTxOs.
   [`on-chain/lib/launch_settings.ak`](../on-chain/lib/launch_settings.ak).
 - Off-chain: [`off-chain/src/contract.ts`](../off-chain/src/contract.ts) (launch
   and claim), [`off-chain/src/settings.ts`](../off-chain/src/settings.ts)
-  (Settings). The launch builder ends the validity range `LAUNCH_TTL_MS` after
-  the chain's latest block and starts the schedule exactly there. It makes the
+  (Settings), [`off-chain/src/verify.ts`](../off-chain/src/verify.ts)
+  (`verifyLaunch`, the verifier). The launch builder ends the validity range
+  `LAUNCH_TTL_MS` after the chain's latest block and starts the schedule there,
+  or within a second after it when that time is not on a slot boundary. It makes the
   beneficiary the lock's `locker` too, with `recovery_time = end_time + 1`, so
   nobody else can ever take the locked share. The floors are deployment
   configuration (`launchpad.json`, written by `just settings-init`), not code

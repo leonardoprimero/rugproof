@@ -13,12 +13,14 @@ import {
 } from "./contract.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
 import { launchSettings, ProtocolSettings } from "./settings.js";
+import { type ChainReader, verifyLaunch } from "./verify.js";
 
 // End-to-end integration test against a real local devnet (Yaci DevKit):
 // launch a Settings instance, launch a token at the floors, see a launch below
-// the floor and a launch while paused rejected by the policy, and claim the
-// vested part of the lock. It is gated so it runs ONLY when a devnet is
-// available and the on-chain blueprint has been built:
+// the floor and a launch while paused rejected by the policy, claim the vested
+// part of the lock, and verify the token from the chain. It is gated so it
+// runs ONLY when a devnet is available and the on-chain blueprint has been
+// built:
 //
 //   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
 //     exported by the devnet component's ephemeral `just test`.
@@ -88,6 +90,22 @@ async function brewWallet(provider: YaciProvider) {
   });
   await wallet.init();
   return { wallet, words, address: await wallet.getChangeAddress() };
+}
+
+/**
+ * The verifier's view of the devnet. Its indexer (Yaci Store) serves every
+ * Blockfrost path the verifier reads except `assets/policy/{policy_id}`; that
+ * one is answered from the indexer's own `assets/policy/{policy}/history`.
+ */
+function devnetChain(provider: YaciProvider): ChainReader {
+  return {
+    fetchAddressUTxOs: (address, asset) => provider.fetchAddressUTxOs(address, asset),
+    get: async (path: string) => {
+      if (!/^assets\/policy\/[0-9a-f]{56}$/.test(path)) return provider.get(path);
+      const history: { unit: string }[] = await provider.get(`${path}/history`);
+      return [...new Set(history.map((h) => h.unit))].map((asset) => ({ asset }));
+    },
+  };
 }
 
 // Short floors, so the lock vests while the test runs. Real deployments use
@@ -193,5 +211,36 @@ const LAUNCH_FEE = 5_000_000n;
     expect(left).toBeGreaterThan(0n);
     expect(left).toBeLessThan(200_000n);
     expect(decodeVestingDatum(remainder!.output.plutusData!)).toEqual(datum);
+
+    // The verifier recognises the token from the chain alone, with its lock,
+    // the claim, and the rest of the supply in the launcher's change.
+    const chain = devnetChain(provider);
+    const deployment = { settings: init.deployment, floors: FLOORS };
+    const report = await verifyLaunch(chain, deployment, launch.policyId);
+    expect(report).toMatchObject({
+      launched: true,
+      assetName: Buffer.from("RUGPROOF").toString("hex"),
+      supply: 1_000_000n,
+      mintTxHash: launch.built.txHash,
+      lock: {
+        locked: 200_000n,
+        shareBps: 2_000,
+        startTime: datum.startTime,
+        endTime: datum.endTime,
+        beneficiary: atFloors.beneficiary,
+        withdrawn: 200_000n - left,
+      },
+      distribution: [{ address, quantity: 800_000n }],
+    });
+    if (!report.launched) throw new Error("unreachable");
+    expect(report.lock.utxos.map((u) => u.input.txHash)).toEqual([claim.txHash]);
+    expect(report.lock.vested + report.lock.stillLocked).toBe(200_000n);
+
+    // An unrelated policy id, the Settings NFT's, is not a launch.
+    expect(await verifyLaunch(chain, deployment, settings.ref.policyId)).toEqual({
+      policyId: settings.ref.policyId,
+      launched: false,
+      reason: "not-launch",
+    });
   }, 600_000);
 });
