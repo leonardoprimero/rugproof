@@ -129,14 +129,15 @@ export type LaunchFloors = {
 };
 
 /**
- * Throws unless the floors guarantee something and can be met: a share in
- * `(0, 10_000]` bps and a positive duration.
+ * Throws unless the floors guarantee something and can be met: a whole share
+ * in `(0, 10_000]` bps and a whole, positive duration.
  */
 export function assertValidFloors(floors: LaunchFloors): void {
   const { minLockedBps, minVestingMs } = floors;
-  if (!(minLockedBps > 0 && minLockedBps <= Number(BPS_DENOMINATOR) && minVestingMs > 0)) {
+  const whole = Number.isSafeInteger(minLockedBps) && Number.isSafeInteger(minVestingMs);
+  if (!(whole && minLockedBps > 0 && minLockedBps <= Number(BPS_DENOMINATOR) && minVestingMs > 0)) {
     throw new Error(
-      `Invalid floors: need 0 < minLockedBps <= ${BPS_DENOMINATOR} and minVestingMs > 0, ` +
+      `Invalid floors: need whole numbers with 0 < minLockedBps <= ${BPS_DENOMINATOR} and minVestingMs > 0, ` +
         `got ${minLockedBps} bps and ${minVestingMs} ms`,
     );
   }

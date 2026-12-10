@@ -201,6 +201,8 @@ describe.runIf(bundled)("Launch transaction (offline evaluation)", () => {
     ["no minimum share", { minLockedBps: 0, minVestingMs: 600_000 }],
     ["a share above 100%", { minLockedBps: 10_001, minVestingMs: 600_000 }],
     ["no minimum duration", { minLockedBps: 2_000, minVestingMs: 0 }],
+    ["a fractional share", { minLockedBps: 2_000.5, minVestingMs: 600_000 }],
+    ["a fractional duration", { minLockedBps: 2_000, minVestingMs: 600_000.5 }],
   ])("refuses a launchpad with %s", async (_, floors) => {
     expect(() =>
       launchTokenParts({
