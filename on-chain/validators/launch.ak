@@ -19,22 +19,26 @@ use sale_types.{SaleDatum, bps_denominator}
 // The rugproof launch policy: a token can only come into existence if, in the
 // very transaction that mints it, the team's share is locked in the
 // contracts-library linear vesting contract, and every other unit is put up
-// for public sale. The team never holds a free token.
+// for public sale. The team cannot mint itself a free token.
 //
 // The policy is one-shot (bound to a UTxO that can be spent only once), so the
 // whole supply is minted in a single transaction and can never grow. Whoever
 // holds a token of this policy therefore knows, without trusting anyone, that
 // at least `min_locked_bps` of the supply was locked for at least
 // `min_vesting_ms` when the token was created, and that the rest went to a
-// `sale` UTxO whose proceeds vest for the team for at least as long.
+// `sale` UTxO that raises at least `min_raise` if it sells out, opens no
+// sooner than `min_sale_delay_ms` after the launch, sells at most
+// `max_buy_bps` of its tokens per transaction, and locks the proceeds of every
+// purchase for the team for at least `min_vesting_ms` from that purchase.
 
 /// `settings_policy` / `settings_token_name` identify the launchpad's Settings
 /// instance (pause flag, fees and treasury). `vesting_hash` is the script hash
 /// of the contracts-library linear vesting validator, and `sale_hash` the
 /// script hash of the `sale` validator applied to that same `vesting_hash`.
-/// `min_locked_bps` and `min_vesting_ms` are the anti-rug floors; being
-/// parameters, they are part of the policy id and nobody can change them
-/// afterwards. `utxo_ref` makes the policy one-shot.
+/// `min_locked_bps`, `min_vesting_ms`, `min_raise`, `min_sale_delay_ms` and
+/// `max_buy_bps` are the anti-rug floors; being parameters, they are part of
+/// the policy id and nobody can change them afterwards. `utxo_ref` makes the
+/// policy one-shot.
 validator launch(
   settings_policy: PolicyId,
   settings_token_name: AssetName,
@@ -42,6 +46,9 @@ validator launch(
   sale_hash: ScriptHash,
   min_locked_bps: Int,
   min_vesting_ms: Int,
+  min_raise: Int,
+  min_sale_delay_ms: Int,
+  max_buy_bps: Int,
   utxo_ref: OutputReference,
 ) {
   mint(_redeemer: Data, policy_id: PolicyId, tx: Transaction) {
@@ -68,6 +75,9 @@ validator launch(
       supply,
       min_locked_bps,
       min_vesting_ms,
+      min_raise,
+      min_sale_delay_ms,
+      max_buy_bps,
       valid_until,
       settings,
     }
@@ -80,6 +90,9 @@ validator launch(
     )
     and {
       !pause_protocol,
+      // A purchase cap is a share of the sale: more than none, at most all.
+      max_buy_bps >= 1,
+      max_buy_bps <= bps_denominator,
       list.any(inputs, fn(input) { input.output_reference == utxo_ref }),
       supply > 0,
       // The supply goes to the team lock and, unless the lock takes all of
@@ -123,6 +136,9 @@ type LaunchContext {
   supply: Int,
   min_locked_bps: Int,
   min_vesting_ms: Int,
+  min_raise: Int,
+  min_sale_delay_ms: Int,
+  max_buy_bps: Int,
   valid_until: Int,
   settings: LaunchParams,
 }
@@ -136,8 +152,8 @@ type TeamLock {
 }
 
 /// Is `lock` a team lock, and `sale` the sale of exactly the rest of the
-/// supply, for the lock's beneficiary, with proceeds vesting no sooner than the
-/// lock? (`sale` holds some of the token, so the rest is positive.)
+/// supply, for the lock's beneficiary, closing no sooner than the lock ends?
+/// (`sale` holds some of the token, so the rest is positive.)
 fn lock_and_sale(lock: Output, sale: Output, ctx: LaunchContext) -> Bool {
   when team_lock(lock, ctx) is {
     Some(lock) -> is_sale(sale, ctx.supply - lock.locked, lock, ctx)
@@ -212,9 +228,11 @@ fn team_lock(output: Output, ctx: LaunchContext) -> Option<TeamLock> {
 }
 
 /// Is `output` the sale of exactly `rest` units of the launched token, at a
-/// positive price, with proceeds vesting for the team `lock`'s beneficiary at
-/// least as long as the floor requires and until the lock has fully vested,
-/// and the fee and treasury the Settings state now?
+/// price that raises at least `min_raise` if it sells out, opening no sooner
+/// than `min_sale_delay_ms` after the launch, capped at `max_buy_bps` per
+/// purchase, with the proceeds of every purchase vesting for the team `lock`'s
+/// beneficiary at least as long as the floor requires, closing only once the
+/// lock has fully vested, and with the fee and treasury the Settings state now?
 fn is_sale(
   output: Output,
   rest: Int,
@@ -227,6 +245,9 @@ fn is_sale(
         policy_id,
         token_name,
         min_vesting_ms,
+        min_raise,
+        min_sale_delay_ms,
+        max_buy_bps,
         valid_until,
         settings,
         ..
@@ -250,15 +271,28 @@ fn is_sale(
             sale.policy_id == policy_id,
             sale.asset_name == token_name,
             sale.price > 0,
+            // The sale records what it was opened with: its purchase cap is a
+            // share of this.
+            sale.for_sale == rest,
+            // Selling out raises at least the floor. A per-unit floor would
+            // not do: the launcher chooses the supply.
+            sale.price * sale.for_sale >= min_raise,
+            // Nobody, the team included, can buy before the public has had
+            // `min_sale_delay_ms` to see the sale...
+            sale.sale_start >= valid_until + min_sale_delay_ms,
+            // ...nor more than `max_buy_bps` of it in one transaction, and at
+            // least one unit can be bought per transaction.
+            sale.max_buy_bps == max_buy_bps,
+            sale.for_sale * sale.max_buy_bps >= bps_denominator,
             sale.beneficiary == lock.beneficiary,
-            // The proceeds cannot start vesting before the launch, and vest at
-            // least as long as the team's own lock must.
-            sale.proceeds_start >= valid_until,
-            sale.proceeds_end - sale.proceeds_start >= min_vesting_ms,
-            sale.proceeds_end > sale.proceeds_start,
+            // The proceeds of every purchase vest at least as long as the
+            // team's own lock must (the `sale` validator starts each schedule
+            // at the purchase), and for some time whatever the floor is.
+            sale.proceeds_duration >= min_vesting_ms,
+            sale.proceeds_duration > 0,
             // The sale can only be closed, freeing its unsold tokens, once the
             // team's own tokens have fully vested.
-            sale.proceeds_end >= lock.end_time,
+            sale.close_after >= lock.end_time,
             // The launchpad's terms at the time of the launch, fixed for the
             // life of the sale.
             sale.fee_bps == settings.sale_fee_bps,
@@ -308,8 +342,36 @@ const test_sale_fee_bps = 100
 /// Lovelace per unit of the token on sale.
 const test_price = 1_500
 
+/// 1_000 ada: the default sale (800_000 units at 1_500) raises 1_200 ada.
+const test_min_raise = 1_000_000_000
+
+/// One hour.
+const test_min_sale_delay_ms = 3_600_000
+
+/// 1% of the sale per purchase.
+const test_max_buy_bps = 100
+
 /// Upper bound of the launch transaction's validity range.
 const test_valid_until = 1_700_000_000_000
+
+/// The launchpad's floors: the `launch` parameters that are not identities.
+type Floors {
+  min_locked_bps: Int,
+  min_vesting_ms: Int,
+  min_raise: Int,
+  min_sale_delay_ms: Int,
+  max_buy_bps: Int,
+}
+
+fn floors() -> Floors {
+  Floors {
+    min_locked_bps: test_min_locked_bps,
+    min_vesting_ms: test_min_vesting_ms,
+    min_raise: test_min_raise,
+    min_sale_delay_ms: test_min_sale_delay_ms,
+    max_buy_bps: test_max_buy_bps,
+  }
+}
 
 fn treasury() -> Address {
   address.from_verification_key(test_treasury_key)
@@ -389,16 +451,21 @@ fn minimal_lock() -> Output {
   )
 }
 
-/// The sale datum the policy expects for the test launch: proceeds vest for
-/// exactly the minimum duration from the upper bound of the validity range.
+/// The sale datum the policy expects for the test launch, next to
+/// `minimal_lock`: 800_000 units, opening exactly the minimum delay after the
+/// launch, proceeds vesting for exactly the minimum duration, closing exactly
+/// when the team lock ends.
 fn sale_datum() -> SaleDatum {
   SaleDatum {
     policy_id: test_policy_id,
     asset_name: test_token_name,
     price: test_price,
+    for_sale: 800_000,
+    max_buy_bps: test_max_buy_bps,
+    sale_start: test_valid_until + test_min_sale_delay_ms,
     beneficiary: team(),
-    proceeds_start: test_valid_until,
-    proceeds_end: test_valid_until + test_min_vesting_ms,
+    proceeds_duration: test_min_vesting_ms,
+    close_after: test_valid_until + test_min_vesting_ms,
     fee_bps: test_sale_fee_bps,
     treasury: treasury(),
   }
@@ -417,7 +484,8 @@ fn sale_output_with(datum: SaleDatum, held: Int) -> Output {
 
 /// The sale of what a lock holding `locked` leaves of the supply.
 fn sale_after(locked: Int) -> Output {
-  sale_output_with(sale_datum(), test_supply - locked)
+  let rest = test_supply - locked
+  sale_output_with(SaleDatum { ..sale_datum(), for_sale: rest }, rest)
 }
 
 /// The sale of what `minimal_lock` leaves: 800_000 units.
@@ -459,7 +527,7 @@ fn good_launch() -> Transaction {
 }
 
 fn run(tx: Transaction) -> Bool {
-  run_with_floors(tx, test_min_locked_bps, test_min_vesting_ms)
+  run_with(tx, floors())
 }
 
 fn run_with_floors(
@@ -467,14 +535,21 @@ fn run_with_floors(
   min_locked_bps: Int,
   min_vesting_ms: Int,
 ) -> Bool {
+  run_with(tx, Floors { ..floors(), min_locked_bps, min_vesting_ms })
+}
+
+fn run_with(tx: Transaction, floors: Floors) -> Bool {
   let redeemer: Data = Void
   launch.mint(
     test_settings_policy,
     test_settings_token_name,
     test_vesting_hash,
     test_sale_hash,
-    min_locked_bps,
-    min_vesting_ms,
+    floors.min_locked_bps,
+    floors.min_vesting_ms,
+    floors.min_raise,
+    floors.min_sale_delay_ms,
+    floors.max_buy_bps,
     mock_output_reference(0),
     redeemer,
     test_policy_id,
@@ -740,10 +815,26 @@ test success_launch_with_the_smallest_lock_at_zero_floors() {
     test_valid_until + 1,
   )
   let sale = sale_output_with(
-    SaleDatum { ..sale_datum(), proceeds_end: test_valid_until + 1 },
+    SaleDatum {
+      ..sale_datum(),
+      for_sale: test_supply - 1,
+      max_buy_bps: bps_denominator,
+      sale_start: test_valid_until,
+      proceeds_duration: 1,
+      close_after: test_valid_until + 1,
+    },
     test_supply - 1,
   )
-  run_with_floors(launch_tx([lock, sale, fee_output()]), 0, 0)
+  run_with(
+    launch_tx([lock, sale, fee_output()]),
+    Floors {
+      min_locked_bps: 0,
+      min_vesting_ms: 0,
+      min_raise: 0,
+      min_sale_delay_ms: 0,
+      max_buy_bps: bps_denominator,
+    },
+  )
 }
 
 // ---- The rest of the supply: all of it at one sale, nowhere else
@@ -815,7 +906,9 @@ test fail_launch_with_the_rest_in_a_second_lock() fail {
 }
 
 test fail_launch_with_sale_holding_less_than_the_rest() fail {
-  run(launch_tx([minimal_lock(), sale_after(200_001), fee_output()]))
+  // The datum still records the rest (800_000): only the holding is short.
+  let sale = sale_output_with(sale_datum(), 799_999)
+  run(launch_tx([minimal_lock(), sale, fee_output()]))
 }
 
 test fail_launch_with_sale_at_another_script() fail {
@@ -872,12 +965,27 @@ test fail_launch_with_sale_of_another_asset_name() fail {
   )
 }
 
+// Without a raise floor, so that only the price is wrong.
+
 test fail_launch_with_zero_price() fail {
-  run(launch_with_sale(SaleDatum { ..sale_datum(), price: 0 }))
+  run_with(
+    launch_with_sale(SaleDatum { ..sale_datum(), price: 0 }),
+    Floors { ..floors(), min_raise: 0 },
+  )
 }
 
 test fail_launch_with_negative_price() fail {
-  run(launch_with_sale(SaleDatum { ..sale_datum(), price: -1 }))
+  run_with(
+    launch_with_sale(SaleDatum { ..sale_datum(), price: -1 }),
+    Floors { ..floors(), min_raise: 0 },
+  )
+}
+
+test success_launch_with_the_smallest_price_without_raise_floor() {
+  run_with(
+    launch_with_sale(SaleDatum { ..sale_datum(), price: 1 }),
+    Floors { ..floors(), min_raise: 0 },
+  )
 }
 
 test fail_launch_with_proceeds_to_another_beneficiary() fail {
@@ -888,10 +996,204 @@ test fail_launch_with_proceeds_to_another_beneficiary() fail {
   )
 }
 
-test fail_launch_with_backdated_proceeds() fail {
+// ---- What a sale raises (JD-A-001 / JD-B-001)
+
+/// The judges' exploit: a dust price lets the team buy the whole rest itself
+/// for about nothing.
+test fail_launch_with_a_dust_price() fail {
+  run(launch_with_sale(SaleDatum { ..sale_datum(), price: 1 }))
+}
+
+/// 800_000 units at 1_500 raise exactly 1_200 ada.
+test success_launch_raising_exactly_the_minimum() {
+  run_with(good_launch(), Floors { ..floors(), min_raise: 1_200_000_000 })
+}
+
+test fail_launch_raising_one_lovelace_less_than_the_minimum() fail {
+  run_with(good_launch(), Floors { ..floors(), min_raise: 1_200_000_001 })
+}
+
+/// The floor is on the whole raise, not per unit: with a per-unit floor, a
+/// launcher would mint a tiny supply. 8 units at 1_500 raise 12_000 lovelace.
+test fail_launch_selling_a_tiny_supply() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(2),
+    2,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  let sale = sale_output_with(
+    SaleDatum { ..sale_datum(), for_sale: 8, max_buy_bps: bps_denominator },
+    8,
+  )
+  let tx = launch_tx([lock, sale, fee_output()])
+  run_with(
+    Transaction {
+      ..tx,
+      mint: assets.from_asset(test_policy_id, test_token_name, 10),
+    },
+    Floors { ..floors(), max_buy_bps: bps_denominator },
+  )
+}
+
+/// The same tiny launch is accepted where the floor allows it.
+test success_launch_selling_a_tiny_supply_without_raise_floor() {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(2),
+    2,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  let sale = sale_output_with(
+    SaleDatum { ..sale_datum(), for_sale: 8, max_buy_bps: bps_denominator },
+    8,
+  )
+  let tx = launch_tx([lock, sale, fee_output()])
+  run_with(
+    Transaction {
+      ..tx,
+      mint: assets.from_asset(test_policy_id, test_token_name, 10),
+    },
+    Floors { ..floors(), max_buy_bps: bps_denominator, min_raise: 12_000 },
+  )
+}
+
+// ---- What the sale records it was opened with
+
+test fail_launch_with_sale_recording_more_than_the_rest() fail {
+  run(launch_with_sale(SaleDatum { ..sale_datum(), for_sale: 800_001 }))
+}
+
+test fail_launch_with_sale_recording_less_than_the_rest() fail {
+  run(launch_with_sale(SaleDatum { ..sale_datum(), for_sale: 799_999 }))
+}
+
+// ---- The opening delay
+
+/// Opens exactly `min_sale_delay_ms` after the launch's upper bound.
+test success_launch_with_the_sale_opening_at_the_delay() {
+  run(good_launch())
+}
+
+test success_launch_with_the_sale_opening_after_the_delay() {
   run(
     launch_with_sale(
-      SaleDatum { ..sale_datum(), proceeds_start: test_valid_until - 1 },
+      SaleDatum {
+        ..sale_datum(),
+        sale_start: test_valid_until + test_min_sale_delay_ms + 1,
+      },
+    ),
+  )
+}
+
+test fail_launch_with_the_sale_opening_before_the_delay() fail {
+  run(
+    launch_with_sale(
+      SaleDatum {
+        ..sale_datum(),
+        sale_start: test_valid_until + test_min_sale_delay_ms - 1,
+      },
+    ),
+  )
+}
+
+/// The judges' chained self-buy needs a sale open in the launch's own block.
+test fail_launch_with_the_sale_open_at_launch() fail {
+  run(launch_with_sale(SaleDatum { ..sale_datum(), sale_start: 0 }))
+}
+
+// ---- The purchase cap
+
+test fail_launch_with_sale_cap_above_the_launchpads() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), max_buy_bps: test_max_buy_bps + 1 },
+    ),
+  )
+}
+
+test fail_launch_with_sale_cap_below_the_launchpads() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), max_buy_bps: test_max_buy_bps - 1 },
+    ),
+  )
+}
+
+fn launch_with_cap(cap: Int) -> Bool {
+  run_with(
+    launch_with_sale(SaleDatum { ..sale_datum(), max_buy_bps: cap }),
+    Floors { ..floors(), max_buy_bps: cap },
+  )
+}
+
+test success_launch_with_a_one_bps_cap() {
+  launch_with_cap(1)
+}
+
+test success_launch_without_cap() {
+  launch_with_cap(bps_denominator)
+}
+
+test fail_launch_with_a_zero_cap() fail {
+  launch_with_cap(0)
+}
+
+test fail_launch_with_a_cap_above_100_percent() fail {
+  launch_with_cap(bps_denominator + 1)
+}
+
+/// A launchpad deployed with a zero cap is broken: it launches nothing, even
+/// a token whose whole supply is locked.
+test fail_launch_locking_the_whole_supply_under_a_zero_cap_floor() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(test_supply),
+    test_supply,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run_with(
+    launch_tx([lock, fee_output()]),
+    Floors { ..floors(), max_buy_bps: 0 },
+  )
+}
+
+/// A team lock leaving `rest` units, sold at `price`.
+fn launch_selling(rest: Int, price: Int) -> Transaction {
+  let locked = test_supply - rest
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(locked),
+    locked,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  let sale = sale_output_with(
+    SaleDatum { ..sale_datum(), price, for_sale: rest },
+    rest,
+  )
+  launch_tx([lock, sale, fee_output()])
+}
+
+/// 1% of 100 units is one unit per purchase; the raise is exactly 1_000 ada.
+test success_launch_with_one_unit_buyable_per_purchase() {
+  run(launch_selling(100, 10_000_000))
+}
+
+/// 1% of 99 units is less than one: nobody could ever buy.
+test fail_launch_with_no_unit_buyable_per_purchase() fail {
+  run(launch_selling(99, 10_101_011))
+}
+
+// ---- The proceeds duration
+
+test success_launch_with_proceeds_vesting_longer_than_the_floor() {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), proceeds_duration: test_min_vesting_ms + 1 },
     ),
   )
 }
@@ -899,34 +1201,14 @@ test fail_launch_with_backdated_proceeds() fail {
 test fail_launch_with_proceeds_vesting_too_short() fail {
   run(
     launch_with_sale(
-      // One millisecond short of the floor, ending with the team lock.
-      SaleDatum {
-        ..sale_datum(),
-        proceeds_start: test_valid_until + 1,
-        proceeds_end: test_valid_until + test_min_vesting_ms,
-      },
+      SaleDatum { ..sale_datum(), proceeds_duration: test_min_vesting_ms - 1 },
     ),
   )
 }
 
 test fail_launch_with_zero_length_proceeds_even_without_duration_floor() fail {
-  let lock = lock_output(
-    test_vesting_hash,
-    bundle(200_000),
-    200_000,
-    test_valid_until,
-    test_valid_until + 1,
-  )
-  let sale = sale_output_with(
-    // Ends after the team lock, but has no length.
-    SaleDatum {
-      ..sale_datum(),
-      proceeds_start: test_valid_until + 10,
-      proceeds_end: test_valid_until + 10,
-    },
-    800_000,
-  )
-  run_with_floors(launch_tx([lock, sale, fee_output()]), test_min_locked_bps, 0)
+  let tx = launch_with_sale(SaleDatum { ..sale_datum(), proceeds_duration: 0 })
+  run_with_floors(tx, test_min_locked_bps, 0)
 }
 
 // ---- Unsold tokens cannot be freed before the team's own tokens vest
@@ -942,25 +1224,25 @@ fn long_lock() -> Output {
   )
 }
 
-fn launch_with_long_lock(proceeds_end: Int) -> Transaction {
+fn launch_with_long_lock(close_after: Int) -> Transaction {
   let sale = sale_output_with(
-    SaleDatum { ..sale_datum(), proceeds_end },
+    SaleDatum { ..sale_datum(), close_after },
     800_000,
   )
   launch_tx([long_lock(), sale, fee_output()])
 }
 
-/// Long enough for the floor, but the sale could be closed, and its unsold
-/// tokens taken, 1 ms before the team lock has fully vested.
-test fail_launch_with_proceeds_ending_before_the_team_lock() fail {
+/// The sale could be closed, and its unsold tokens taken, 1 ms before the
+/// team lock has fully vested.
+test fail_launch_with_close_before_the_team_lock_ends() fail {
   run(launch_with_long_lock(test_valid_until + test_min_vesting_ms + 9))
 }
 
-test success_launch_with_proceeds_ending_with_the_team_lock() {
+test success_launch_with_close_when_the_team_lock_ends() {
   run(launch_with_long_lock(test_valid_until + test_min_vesting_ms + 10))
 }
 
-test success_launch_with_proceeds_ending_after_the_team_lock() {
+test success_launch_with_close_after_the_team_lock_ends() {
   run(launch_with_long_lock(test_valid_until + test_min_vesting_ms + 11))
 }
 
