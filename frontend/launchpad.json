@@ -3,15 +3,20 @@
   "deployment": {
     "settings": {
       "seedUtxo": {
-        "txHash": "507089404b12514a2e46988215f285ef20f3c22a98c537be800804f9be37401e",
-        "outputIndex": 0
+        "txHash": "43f64b3f7039e37731852b127faf163d1165c27af35d9add01b95fda31ef8525",
+        "outputIndex": 1
       },
       "authKeyHash": "e0511f20b3bcbc55c37eef8df25c8ee0753383789b7cad3edd3c0223",
       "applyDelay": 0
     },
     "floors": {
       "minLockedBps": 2000,
-      "minVestingMs": 15552000000
-    }
+      "minVestingMs": 15552000000,
+      "minRaise": 1000000000,
+      "minSaleDelayMs": 600000,
+      "maxBuyBps": 500,
+      "saleRampMs": 259200000
+    },
+    "saleHash": "fe4dd9008634a98c09b40074b8dbd9a4c40b075406af8f760408941f"
   }
 }

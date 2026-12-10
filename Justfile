@@ -35,8 +35,10 @@ test-integration:
 
 # --- Frontend (Vite + React) ---
 # Build the blueprint and the off-chain library, then build and serve the web
-# app at http://localhost:4173 against preprod. Needs VITE_BLOCKFROST_PROJECT_ID
-# (see README.md). Long-running: Ctrl-C to stop.
+# app (Verify, Launch, Buy, Claim) at http://localhost:4173 against preprod.
+# Needs no key: it reads Koios's public tier through the server's /koios proxy.
+# Optional: VITE_KOIOS_API_KEY / VITE_KOIOS_URL, VITE_DEMETER_API_KEY or
+# VITE_BLOCKFROST_PROJECT_ID (see README.md). Long-running: Ctrl-C to stop.
 frontend: build-on-chain
     @echo '{{BOLD + CYAN}}▶ frontend · serving · Vite{{NORMAL}}'
     @just -f frontend/Justfile serve

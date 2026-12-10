@@ -1,6 +1,6 @@
 ---
 title: "Rugproof"
-subtitle: "Token launches where the team cannot sell on day one, and anyone can check it"
+subtitle: "Token launches where the team gets no free tokens, and anyone can check it"
 author: "Leonardo Caliva · Cardano DevX Hackathon · December 2026"
 ---
 
@@ -25,50 +25,72 @@ says its tokens are vested. None of these can be checked by the buyer.
 
 Rugproof is a launchpad with one rule, enforced by the chain itself:
 
-> **A token cannot be created unless the team's share is locked in the same
-> transaction that creates it.**
+> **A token cannot be created unless, in the same transaction, the team's share
+> is locked and every other token is put on a public sale.**
 
 The `launch` minting policy refuses to mint unless a minimum share of the supply
 goes straight into the linear vesting contract of IOG's ContractsLibrary, for a
-minimum time. The supply is minted once and can never grow. The vesting contract
-has no path that releases locked tokens early, to the team or to anyone else.
+minimum time, and the rest goes to one public sale at a fixed price. The team
+gets **zero free tokens**. The supply is minted once and can never grow.
 
-The minimums are part of the token's policy id. Nobody can lower them afterwards:
-not the team, and not us.
+The sale is built so the team cannot quietly buy it out:
+
+- it opens only after a delay, so it is public before anyone can buy;
+- each purchase is capped, and the tokens are released on a linear ramp, so
+  nobody can buy the sale in one go, however many purchases they chain;
+- selling out must raise a minimum, so a dust price is impossible;
+- **the ADA each buyer pays is itself locked for the team** in the same vesting
+  contract, released over months from that purchase.
+
+All of these minimums are part of the token's policy id. Nobody can lower them
+afterwards: not the team, and not us.
 
 For the buyer this becomes a single question with a yes-or-no answer. Paste a
 policy id into the **Verifier** and it says whether the team is locked, how
-much, until when, how much has already vested, and where the rest of the supply
-went at launch. The verifier trusts no registry and no metadata: it recomputes
-the policy id from the launch transaction, so a fake "Rugproof" token cannot
-pass.
+much and until when, that the team got no free tokens, and how the sale is
+going: price, sold, raised and every buyer. The verifier trusts no registry and
+no metadata: it recomputes the policy id from the launch transaction, so a fake
+"Rugproof" token cannot pass.
+
+**Try it on preprod:** <https://leonardoprimero.github.io/rugproof/> (Verify
+needs no wallet; Launch, Buy and Claim need a CIP-30 wallet such as Lace).
 
 ## What is built
 
 | Piece | Status |
 |------------------------------------------|------|
-| `launch` minting policy (Aiken), 27 tests, independently verified against the real vesting validator | Done |
-| Launch and claim transaction builders, CLI, end-to-end test on a local devnet | Done |
-| Settings (pause, fee, treasury) on ContractsLibrary Settings | Done |
-| Verifier: recomputes the policy id from the launch transaction, no registry | Done |
-| Web app: verify, launch and claim, started with one command | Done |
-| Deployed on preprod and tested end to end with a browser wallet: a token launched, verified and claimed | Done |
+| `launch` minting policy and `sale` validator (Aiken), 187 tests | Done |
+| Three rounds of independent adversarial review; every finding fixed and pinned by a test | Done |
+| Launch, buy, claim and close transaction builders, CLI, end-to-end test on a local devnet | Done |
+| Settings (pause, launch fee, sale fee, treasury) on ContractsLibrary Settings | Done |
+| Verifier: recomputes the policy id, follows the sale purchase by purchase, no registry | Done |
+| Web app: verify, launch, buy and claim; one command locally, hosted for preprod | Done |
+| Deployed on preprod with a demo token whose sale is open | Done |
 
 The project was generated with `cardano-init` and composes three ContractsLibrary
-pieces as published: linear vesting, Settings and pluggable credentials. We wrote
-one validator, about 100 lines of logic.
+pieces as published: linear vesting, Settings and pluggable credentials. We
+wrote two small validators: the policy that enforces the launch, and the sale.
 
 ## Why this is different
 
 - **Checked by the chain, not by a website.** Existing "locks" are a claim made
-  after the fact. Here the token does not exist unless the lock does.
+  after the fact. Here the token does not exist unless the lock and the public
+  sale do.
+- **The money is locked too.** Presale platforms hand the raise to the team.
+  Here every buyer's ADA vests for the team over months, so there is no pile
+  of cash to run away with.
 - **No trust in the launchpad.** The floors are immutable parameters. The admin
-  can pause new launches or change the fee, and nothing else.
+  can pause new launches or change the fees for future launches, and nothing
+  else.
 - **No registry to corrupt.** Verification is a hash recomputation from public
   data. Any wallet, DEX or explorer can run it.
-- **Honest about its limits.** Rugproof proves one fact: the team's share is
-  locked. It does not vouch for the project, and the verifier shows where the
-  unlocked supply went so buyers can judge it.
+- **Reviewed adversarially.** Three rounds of independent attack on the
+  contracts closed a dust-price self-buy, purchases chained in one block and
+  fast-vesting late purchases, each pinned by a test.
+- **Honest about its limits.** Nothing on-chain can tell a team's wallet from a
+  buyer's: a team can still buy its own sale through other wallets, but only at
+  the public price, no faster than the ramp, in public, with that money locked
+  for itself. Rugproof does not vouch for the project.
 
 ## Market
 
@@ -104,47 +126,56 @@ check it.
 
 ## Business model
 
-Three revenue lines, in the order we will turn them on.
+Four revenue lines. The first two are already enforced on-chain.
 
 1. **Launch fee.** A flat fee per launch, paid on-chain to the treasury and
-   enforced by the policy. It is already implemented: the preprod deployment
-   charges 25 ADA for testing. The fee lives in the Settings UTxO, not in the
-   policy, so the admin sets the mainnet fee without touching the policy or its
-   floors. Proposed mainnet fee: **1,000 ADA, about USD 128** at ADA = USD 0.128
-   on 10 December 2026 [14], below Team Finance's USD 150 for a lock alone [11].
-   For that price a team gets the token, the lock and a public proof in one
+   enforced by the policy. The preprod deployment charges 25 ADA for testing.
+   The fee lives in the Settings UTxO, not in the policy, so the admin sets the
+   mainnet fee without touching the policy or its floors. Proposed mainnet fee:
+   **1,000 ADA, about USD 128** at ADA = USD 0.128 on 10 December 2026 [14],
+   below Team Finance's USD 150 for a lock alone [11]. For that price a team
+   gets the token, the lock, the public sale and a public proof in one
    transaction.
-2. **Verification API and badge.** Wallets, DEXs, aggregators and explorers
+2. **Sale fee.** **1% of every purchase**, paid by the buyer on top of the
+   price and enforced by the `sale` validator. It is live on preprod. PinkSale
+   takes 5% of the funds raised [13]; ours is a fifth of that, and the team
+   keeps the whole raise.
+3. **Verification API and badge.** Wallets, DEXs, aggregators and explorers
    query "is this token Rugproof, and what is locked?" and show a badge. The
    check itself stays free and open; what is sold is a hosted, indexed,
    always-on answer with an SLA.
-3. **Launch partner tier.** Existing launchpads add a "team locked" option built
+4. **Launch partner tier.** Existing launchpads add a "team locked" option built
    on the `launch` policy, with a revenue share per launch.
 
 ### Unit economics
 
-Costs are low by design: no backend is needed to launch or to verify, and the
+Costs are low by design: no backend is needed to launch, buy or verify, and the
 web app is static.
 
 | Assumption | Conservative | Base | Ambitious |
 |------------------------------|----------:|----------:|----------:|
 | Launches per year | 50 | 200 | 800 |
 | Launch fee revenue (1,000 ADA each) | 50,000 ADA | 200,000 ADA | 800,000 ADA |
+| Sale fee revenue (1% of 10,000 ADA raised per launch) | 5,000 ADA | 20,000 ADA | 80,000 ADA |
 | API customers (500 ADA a month each) | 0 | 2 | 6 |
 | API revenue per year | 0 ADA | 12,000 ADA | 36,000 ADA |
 | Partner launches (250 ADA revenue share each) | 0 | 50 | 200 |
 | Partner revenue per year | 0 ADA | 12,500 ADA | 50,000 ADA |
-| **Total revenue per year** | **50,000 ADA** | **224,500 ADA** | **886,000 ADA** |
+| **Total revenue per year** | **55,000 ADA** | **244,500 ADA** | **966,000 ADA** |
 | Running costs per year (hosting, indexer, domain) | 3,000 ADA | 6,000 ADA | 15,000 ADA |
-| **Operating result per year** | **47,000 ADA** | **218,500 ADA** | **871,000 ADA** |
-| Total revenue in USD | USD 6,400 | USD 28,736 | USD 113,408 |
+| **Operating result per year** | **52,000 ADA** | **238,500 ADA** | **951,000 ADA** |
+| Total revenue in USD | USD 7,040 | USD 31,296 | USD 123,648 |
 | Running costs in USD | USD 384 | USD 768 | USD 1,920 |
-| **Operating result in USD** | **USD 6,016** | **USD 27,968** | **USD 111,488** |
+| **Operating result in USD** | **USD 6,656** | **USD 30,528** | **USD 121,728** |
 
 USD figures use ADA = USD 0.128 [14] and move with the ADA price. Only the price
 is a measurement; every other row is an assumption:
 
 - **Launch fee:** 1,000 ADA, set just below the Team Finance benchmark [11].
+- **Sale fee:** 1% of what buyers pay, on top of the price, a fifth of
+  PinkSale's 5% [13]. **Assumed average raise: 10,000 ADA per launch**
+  (about USD 1,280), so 100 ADA of sale fee per launch. Counted on our own
+  launches only, not on partner launches.
 - **Launches:** the base case needs about 17 team launches a month, a small
   share of the launch activity Cardano has already shown [8]-[10].
 - **API:** 500 ADA (about USD 64) a month per customer; none in the
@@ -153,19 +184,22 @@ is a measurement; every other row is an assumption:
   own fee.
 - **Running costs:** a static site, a paid chain-indexer plan and a domain.
 
-The one-off cost before mainnet is a security audit. Rugproof adds a single
-small validator; simple smart-contract audits typically cost USD 5,000-20,000
-[15]. The base case earns about USD 2,331 a month, so it repays the upper end
-(USD 20,000, about 156,250 ADA) in about 9 months; the conservative case
-repays the lower end (USD 5,000) in about 10 months. We treat the audit as the
+The one-off cost before mainnet is a security audit. Rugproof adds two small
+validators, already reviewed adversarially in three rounds; simple
+smart-contract audits typically cost USD 5,000-20,000 [15]. The base case earns
+about USD 2,544 a month, so it repays the upper end (USD 20,000, about 156,250
+ADA) in about 8 months; the conservative case earns about USD 555 a month and
+repays the lower end (USD 5,000) in about 9 months. We treat the audit as the
 first use of prize or grant money.
 
 The business does not depend on token speculation. It earns when honest teams
-launch and when platforms want to show their users which teams are locked.
+launch, when buyers trust those launches enough to buy, and when platforms want
+to show their users which teams are locked.
 
 ## Go to market
 
-1. **Mainnet, audited.** One validator to audit; the rest is ContractsLibrary.
+1. **Mainnet, audited.** Two small validators to audit; the rest is
+   ContractsLibrary. Mainnet floors: a 24-hour opening delay and a 7-day ramp.
 2. **First ten launches by hand**, with teams from the Latin American Cardano
    community.
 3. **Verifier first.** The verifier is useful before a single token launches
@@ -175,7 +209,8 @@ launch and when platforms want to show their users which teams are locked.
 
 ## Roadmap
 
-- **Now:** policy, builders, verifier and web app on preprod.
+- **Now:** launch policy, public sale, builders, verifier and web app, live
+  on preprod.
 - **Next:** audit, mainnet deploy, multiple team beneficiaries per launch,
   cliff schedules when ContractsLibrary supports them.
 - **Later:** locked liquidity with the same rule, verification API, partner tier.

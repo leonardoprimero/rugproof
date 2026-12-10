@@ -1,10 +1,12 @@
-# Frontend — the rugproof web app (Verify, Launch, Claim), for preprod.
+# Frontend — the rugproof web app (Verify, Launch, Buy, Claim), for preprod.
 # Part of rugproof
 #
 # A Vite + React single-page app with no backend. It imports the off-chain
 # library from ../off-chain (built into its dist/, with the launch policy from
 # the blueprint bundled in), so building it builds that first. It reads the
-# launchpad from launchpad.json and the provider key from
+# launchpad from launchpad.json. It reads the chain through Koios's public tier
+# (no key; `serve` proxies it same-origin at /koios), or through the provider
+# set in VITE_KOIOS_URL / VITE_KOIOS_API_KEY, VITE_DEMETER_API_KEY or
 # VITE_BLOCKFROST_PROJECT_ID (see ../README.md).
 
 # Install dependencies only when needed: node_modules is missing, or
