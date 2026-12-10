@@ -159,3 +159,11 @@ from the vesting script's UTxOs.
 
 - On-chain: [`on-chain/validators/launch.ak`](../on-chain/validators/launch.ak),
   [`on-chain/lib/launch_settings.ak`](../on-chain/lib/launch_settings.ak).
+- Off-chain: [`off-chain/src/contract.ts`](../off-chain/src/contract.ts) (launch
+  and claim), [`off-chain/src/settings.ts`](../off-chain/src/settings.ts)
+  (Settings). The launch builder ends the validity range `LAUNCH_TTL_MS` after
+  the chain's latest block and starts the schedule exactly there. It makes the
+  beneficiary the lock's `locker` too, with `recovery_time = end_time + 1`, so
+  nobody else can ever take the locked share. The floors are deployment
+  configuration (`launchpad.json`, written by `just settings-init`), not code
+  constants.

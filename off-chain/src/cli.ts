@@ -1,9 +1,11 @@
-import { getBundledValidators, hasBundledBlueprint } from "./contract.js";
+import { deserializeAddress } from "@meshsdk/core";
+
+import { assertValidFloors, hasBundledBlueprint, type LaunchFloors } from "./contract.js";
 import {
-  createGiftCardContractFromEnv,
+  createLaunchpadFromEnv,
   createWalletFromEnv,
+  type ChainEnv,
   DEPLOYMENT_FILE,
-  type GiftCardEnv,
   loadDeployment,
   loadEnv,
   resolveNetwork,
@@ -14,17 +16,17 @@ import {
 } from "./node.js";
 import { launchSettings } from "./settings.js";
 
-// Runnable entry point for `just dev` / `npm start` and the Settings and gift
-// card commands. It submits real transactions when the blueprint is bundled and
-// the required environment variables are present, and degrades to guidance
-// otherwise. The blueprint is bundled from ../blueprint/plutus.json before this
-// runs (the npm "pre" hooks call scripts/bundle-blueprint.mjs).
+// Runnable entry point for `just dev` / `npm start` and the launchpad commands.
+// It submits real transactions when the blueprint is bundled and the required
+// environment variables are present, and degrades to guidance otherwise. The
+// blueprint is bundled from ../blueprint/plutus.json before this runs (the npm
+// "pre" hooks call scripts/bundle-blueprint.mjs).
 //
-//   npm start                                 # status: blueprint + env + settings
-//   npx tsx src/cli.ts settings-init [delayMs] # launch the Settings instance
-//   npx tsx src/cli.ts pause | unpause         # propose + apply the pause flag
-//   npx tsx src/cli.ts create <name> <lovelace>
-//   npx tsx src/cli.ts redeem <createTxHash>
+//   npm start                                   # status: blueprint + env + settings
+//   npx tsx src/cli.ts settings-init <launchFee> <treasury> <minLockedBps> <minVestingMs> [applyDelayMs]
+//   npx tsx src/cli.ts pause | unpause           # propose + apply the pause flag
+//   npx tsx src/cli.ts launch <tokenName> <supply> <locked> <vestingMs>
+//   npx tsx src/cli.ts claim <txHash>            # claim what a lock has vested
 
 async function printStatus(): Promise<void> {
   if (!hasBundledBlueprint()) {
@@ -34,11 +36,7 @@ async function printStatus(): Promise<void> {
     );
     return;
   }
-
-  const { giftCard, redeem } = getBundledValidators();
-  console.log("Bundled on-chain blueprint:");
-  console.log(`  gift_card (mint):  ${giftCard.length} hex chars`);
-  console.log(`  redeem    (spend): ${redeem.length} hex chars`);
+  console.log("Bundled on-chain blueprint: launch (mint).");
   console.log("");
 
   const env = loadEnv();
@@ -50,24 +48,29 @@ async function printStatus(): Promise<void> {
 
   const deployment = loadDeployment();
   if (deployment === null) {
-    console.log("Environment ready. No Settings instance yet; launch one with:");
-    console.log("  npx tsx src/cli.ts settings-init");
+    console.log("Environment ready. No launchpad yet; deploy one with:");
+    console.log("  npx tsx src/cli.ts settings-init <launchFee> <treasury> <minLockedBps> <minVestingMs>");
     return;
   }
-  const { settings } = await createGiftCardContractFromEnv({ env: env.env, deployment });
+  const { floors } = deployment;
+  console.log(
+    `Floors: lock >= ${floors.minLockedBps} bps of the supply for >= ${floors.minVestingMs} ms`,
+  );
+  const { settings } = await createLaunchpadFromEnv({ env: env.env, deployment });
   try {
-    const state = await settings.read();
-    console.log(`Settings: pause_protocol = ${state.paused}`);
-    if (state.pending) {
-      const at = new Date(state.pending.applyAfter).toISOString();
-      console.log(`  pending: pause_protocol = ${state.pending.paused} (apply after ${at})`);
+    const { current, pending } = await settings.read();
+    console.log(`Settings: pause_protocol = ${current.paused}`);
+    console.log(`  launch fee: ${current.launchFee} lovelace to ${current.treasury}`);
+    if (pending) {
+      const at = new Date(pending.applyAfter).toISOString();
+      console.log(`  pending: pause_protocol = ${pending.value.paused} (apply after ${at})`);
     }
   } catch (err) {
     console.log(err instanceof Error ? err.message : String(err));
   }
 }
 
-function requireEnv(): GiftCardEnv {
+function requireEnv(): ChainEnv {
   if (!hasBundledBlueprint()) {
     throw new Error(
       "No blueprint bundled. Build on-chain first: " +
@@ -89,14 +92,34 @@ async function connect() {
   const deployment = loadDeployment();
   if (deployment === null) {
     throw new Error(
-      `No Settings instance (${DEPLOYMENT_FILE} missing). Launch one first: ` +
+      `No launchpad (${DEPLOYMENT_FILE} missing). Deploy one first: ` +
         "npx tsx src/cli.ts settings-init",
     );
   }
-  return createGiftCardContractFromEnv({ env, deployment });
+  return createLaunchpadFromEnv({ env, deployment });
 }
 
-async function settingsInit(applyDelay: number): Promise<void> {
+/** A non-negative whole number argument. */
+function wholeNumber(name: string, value: string | undefined): bigint {
+  if (value === undefined || !/^\d+$/.test(value)) {
+    throw new Error(`${name} must be a whole number, got "${value ?? ""}"`);
+  }
+  return BigInt(value);
+}
+
+/** A non-negative whole number argument that fits a JS number. */
+function safeNumber(name: string, value: string | undefined): number {
+  const n = Number(wholeNumber(name, value));
+  if (!Number.isSafeInteger(n)) throw new Error(`${name} is too large`);
+  return n;
+}
+
+async function settingsInit(
+  launchFee: bigint,
+  treasury: string,
+  floors: LaunchFloors,
+  applyDelay: number,
+): Promise<void> {
   const env = requireEnv();
   const { wallet, provider } = await createWalletFromEnv(env);
 
@@ -111,17 +134,22 @@ async function settingsInit(applyDelay: number): Promise<void> {
     provider,
     wallet,
     network: await resolveNetwork(env, provider),
+    launchFee,
+    treasury,
     applyDelay,
   });
   await built.sign();
   await built.submit();
   const { txHash } = built;
   await waitForTx(provider, txHash, address);
-  saveDeployment(deployment);
+  saveDeployment({ settings: deployment, floors });
 
-  console.log("Settings launched with pause_protocol = false.");
+  console.log(`Settings launched: fee ${launchFee} lovelace to ${treasury}, not paused.`);
   console.log(`  tx: ${txHash}`);
-  console.log(`  saved to ${DEPLOYMENT_FILE}; gift cards are bound to it.`);
+  console.log(
+    `  floors: ${floors.minLockedBps} bps locked for ${floors.minVestingMs} ms; ` +
+      `saved to ${DEPLOYMENT_FILE}.`,
+  );
 }
 
 async function setPaused(paused: boolean): Promise<void> {
@@ -130,13 +158,13 @@ async function setPaused(paused: boolean): Promise<void> {
 
   // The settings validator rejects a proposal that doesn't change the value.
   const state = await settings.read();
-  if (state.paused === paused && state.pending === null) {
+  if (state.current.paused === paused && state.pending === null) {
     console.log(`Already pause_protocol = ${paused}; nothing to do.`);
     return;
   }
 
   let applyAfter: number;
-  if (state.pending?.paused === paused) {
+  if (state.pending?.value.paused === paused) {
     applyAfter = state.pending.applyAfter;
     console.log(`pause_protocol = ${paused} is already proposed; applying it.`);
   } else {
@@ -162,43 +190,55 @@ async function setPaused(paused: boolean): Promise<void> {
   console.log(`  tx: ${applyTx}`);
 }
 
-async function create(tokenName: string, lovelace: string): Promise<void> {
-  const { contract, wallet, provider } = await connect();
+async function launch(
+  tokenName: string,
+  supply: bigint,
+  locked: bigint,
+  vestingMs: number,
+): Promise<void> {
+  const { launchpad, wallet, provider } = await connect();
 
   const address = await wallet.getChangeAddress();
   const topped = await topupOnDevnet(provider, address, "10000"); // 10,000 ADA
   if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
 
-  const built = await contract.createGiftCard(tokenName, { lovelace: BigInt(lovelace) });
+  // The wallet's own key is the beneficiary of the lock.
+  const { pubKeyHash } = deserializeAddress(address);
+  const { built, policyId } = await launchpad.launch({
+    tokenName,
+    supply,
+    locked,
+    vestingMs,
+    beneficiary: { kind: "key", hash: pubKeyHash },
+  });
   await built.sign(); // the wallet signs
   await built.submit();
   const { txHash } = built;
   await waitForTx(provider, txHash, address);
 
-  console.log(`Gift card "${tokenName}" created.`);
+  console.log(`Launched "${tokenName}": ${supply} minted, ${locked} locked for ${vestingMs} ms.`);
+  console.log(`  policy id: ${policyId}`);
   console.log(`  tx: ${txHash}`);
-  console.log("Redeem it with:");
-  console.log(`  npx tsx src/cli.ts redeem ${txHash}`);
+  console.log("Claim what has vested with:");
+  console.log(`  npx tsx src/cli.ts claim ${txHash}`);
 }
 
-async function redeem(createTxHash: string): Promise<void> {
-  const { contract, provider, wallet } = await connect();
+async function claim(txHash: string): Promise<void> {
+  const { launchpad, provider, wallet } = await connect();
 
-  const giftCardUtxo = await contract.getGiftCardUtxo(createTxHash);
-  if (giftCardUtxo === undefined) {
-    throw new Error(
-      `No gift-card UTxO (output with an inline datum) found in tx ${createTxHash}.`,
-    );
+  const lockUtxo = await launchpad.getLockUtxo(txHash);
+  if (lockUtxo === undefined) {
+    throw new Error(`No unspent vesting UTxO found in tx ${txHash}.`);
   }
 
-  const built = await contract.redeemGiftCard(giftCardUtxo);
+  const built = await launchpad.claim(lockUtxo);
   await built.sign();
   await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, await wallet.getChangeAddress());
+  await waitForTx(provider, built.txHash, await wallet.getChangeAddress());
 
-  console.log("Gift card redeemed; assets released to your wallet.");
-  console.log(`  tx: ${txHash}`);
+  console.log("Claimed the vested tokens to your wallet.");
+  console.log(`  tx: ${built.txHash}`);
+  console.log("Claim the rest later from this transaction's remainder.");
 }
 
 async function main(): Promise<void> {
@@ -210,11 +250,23 @@ async function main(): Promise<void> {
       await printStatus();
       break;
     case "settings-init": {
-      const delay = Number(args[0] ?? "0");
-      if (!Number.isSafeInteger(delay) || delay < 0) {
-        throw new Error("usage: settings-init [applyDelayMs]");
+      if (args.length < 4) {
+        throw new Error(
+          "usage: settings-init <launchFee> <treasury> <minLockedBps> <minVestingMs> [applyDelayMs]",
+        );
       }
-      await settingsInit(delay);
+      const floors = {
+        minLockedBps: safeNumber("minLockedBps", args[2]),
+        minVestingMs: safeNumber("minVestingMs", args[3]),
+      };
+      // Refuse floors no launch could meet before paying to deploy them.
+      assertValidFloors(floors);
+      await settingsInit(
+        wholeNumber("launchFee", args[0]),
+        args[1]!,
+        floors,
+        safeNumber("applyDelayMs", args[4] ?? "0"),
+      );
       break;
     }
     case "pause":
@@ -223,22 +275,27 @@ async function main(): Promise<void> {
     case "unpause":
       await setPaused(false);
       break;
-    case "create":
-      if (args.length < 2) {
-        throw new Error("usage: create <tokenName> <lovelace>");
+    case "launch":
+      if (args.length < 4) {
+        throw new Error("usage: launch <tokenName> <supply> <locked> <vestingMs>");
       }
-      await create(args[0]!, args[1]!);
+      await launch(
+        args[0]!,
+        wholeNumber("supply", args[1]),
+        wholeNumber("locked", args[2]),
+        safeNumber("vestingMs", args[3]),
+      );
       break;
-    case "redeem":
+    case "claim":
       if (args.length < 1) {
-        throw new Error("usage: redeem <createTxHash>");
+        throw new Error("usage: claim <txHash>");
       }
-      await redeem(args[0]!);
+      await claim(args[0]!);
       break;
     default:
       throw new Error(
         `Unknown command "${command}". ` +
-          "Use: status | settings-init | pause | unpause | create | redeem",
+          "Use: status | settings-init | pause | unpause | launch | claim",
       );
   }
 }

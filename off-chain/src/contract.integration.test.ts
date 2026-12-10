@@ -1,19 +1,24 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { MeshWallet, YaciProvider } from "@meshsdk/core";
+import { type BuiltTx, deserializeAddress, MeshWallet, YaciProvider } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
-import { GiftCardContract, hasBundledBlueprint } from "./contract.js";
+import {
+  decodeVestingDatum,
+  hasBundledBlueprint,
+  type LaunchFloors,
+  type LaunchInput,
+  Launchpad,
+} from "./contract.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
-import type { BuiltTx } from "@meshsdk/core";
-
 import { launchSettings, ProtocolSettings } from "./settings.js";
 
 // End-to-end integration test against a real local devnet (Yaci DevKit):
-// launch a Settings instance, lock a gift card, pause the protocol (redeeming
-// is then rejected), unpause it, and redeem. It is gated so it runs ONLY when a
-// devnet is available and the on-chain blueprint has been built:
+// launch a Settings instance, launch a token at the floors, see a launch below
+// the floor and a launch while paused rejected by the policy, and claim the
+// vested part of the lock. It is gated so it runs ONLY when a devnet is
+// available and the on-chain blueprint has been built:
 //
 //   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
 //     exported by the devnet component's ephemeral `just test`.
@@ -37,7 +42,7 @@ const canRun = indexerUrl !== "" && hasBundledBlueprint();
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
 if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
-  describe("GiftCard + Settings on a Yaci devnet", () => {
+  describe("Launchpad on a Yaci devnet", () => {
     it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
       throw new Error(
         "Devnet is live but no bundled blueprint — build the on-chain component first.",
@@ -71,22 +76,31 @@ async function poll<T>(
   throw new Error("timed out waiting for the devnet to reach the expected state");
 }
 
-(canRun ? describe : describe.skip)("GiftCard + Settings on a Yaci devnet", () => {
-  it("redeems only while the protocol is not paused", async () => {
-    const provider = new YaciProvider(indexerUrl, adminUrl);
+/** A fresh throwaway wallet. (brew() returns the mnemonic words; tolerate string or string[].) */
+async function brewWallet(provider: YaciProvider) {
+  const brewed = MeshWallet.brew();
+  const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+  const wallet = new MeshWallet({
+    networkId: 0,
+    fetcher: provider,
+    submitter: provider,
+    key: { type: "mnemonic", words },
+  });
+  await wallet.init();
+  return { wallet, words, address: await wallet.getChangeAddress() };
+}
 
-    // A fresh throwaway wallet — no seed phrase needed, the devnet faucet funds
-    // it. (brew() returns the mnemonic words; tolerate string or string[].)
-    const brewed = MeshWallet.brew();
-    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
-    const wallet = new MeshWallet({
-      networkId: 0,
-      fetcher: provider,
-      submitter: provider,
-      key: { type: "mnemonic", words },
-    });
-    await wallet.init();
-    const address = await wallet.getChangeAddress();
+// Short floors, so the lock vests while the test runs. Real deployments use
+// months, not minutes; the floors are deployment configuration either way.
+const FLOORS: LaunchFloors = { minLockedBps: 2_000, minVestingMs: 600_000 };
+const LAUNCH_FEE = 5_000_000n;
+
+(canRun ? describe : describe.skip)("Launchpad on a Yaci devnet", () => {
+  it("launches only at the floors and while not paused; the beneficiary claims", async () => {
+    const provider = new YaciProvider(indexerUrl, adminUrl);
+    const { wallet, words, address } = await brewWallet(provider);
+    // The treasury only receives: it needs no funds.
+    const { address: treasury } = await brewWallet(provider);
 
     // Fund from the faucet: a small UTxO usable as collateral + large ones to
     // spend. NOTE: Yaci's topup amount is in ADA, not lovelace.
@@ -109,47 +123,75 @@ async function poll<T>(
     );
     const settingsInput = { provider, wallet, network };
 
-    // Launch the Settings instance, unpaused.
-    const launch = await launchSettings({ ...settingsInput, applyDelay: 0 });
-    await waitForTx(provider, await signAndSubmit(launch.built));
-    const settings = new ProtocolSettings({ ...settingsInput, deployment: launch.deployment });
-    expect(await settings.read()).toEqual({ paused: false, pending: null });
+    // Launch the Settings instance, unpaused, with the fee and the treasury.
+    const init = await launchSettings({
+      ...settingsInput,
+      launchFee: LAUNCH_FEE,
+      treasury,
+      applyDelay: 0,
+    });
+    await waitForTx(provider, await signAndSubmit(init.built));
+    const settings = new ProtocolSettings({ ...settingsInput, deployment: init.deployment });
+    expect(await settings.read()).toEqual({
+      current: { paused: false, launchFee: LAUNCH_FEE, treasury },
+      pending: null,
+    });
 
-    const contract = new GiftCardContract({
+    const launchpad = new Launchpad({
       provider,
       network,
       wallet,
       settings: settings.ref,
+      floors: FLOORS,
     });
 
-    const setPaused = async (paused: boolean) => {
-      const proposal = await settings.proposePaused(paused);
-      await waitForTx(provider, await signAndSubmit(proposal.built));
-      await waitUntil(provider, proposal.applyAfter);
-      await waitForTx(provider, await signAndSubmit(await settings.apply()));
-      expect(await settings.read()).toEqual({ paused, pending: null });
+    // A launch at the floors: 20% of the supply locked for the minimum duration.
+    const atFloors: LaunchInput = {
+      tokenName: "RUGPROOF",
+      supply: 1_000_000n,
+      locked: 200_000n,
+      vestingMs: FLOORS.minVestingMs,
+      beneficiary: { kind: "key", hash: deserializeAddress(address).pubKeyHash },
     };
 
-    // Create: mint a unique token and lock 5 ADA at the redeem script address.
-    const create = await contract.createGiftCard("IntegrationGift", {
-      lovelace: 5_000_000n,
+    // Accepted: the token is minted and its share is locked in vesting.
+    const launch = await launchpad.launch(atFloors);
+    await waitForTx(provider, await signAndSubmit(launch.built), address);
+    const unit = launch.policyId + Buffer.from("RUGPROOF").toString("hex");
+    const lock = await launchpad.getLockUtxo(launch.built.txHash);
+    expect(lock, "the launch should lock the share in vesting").toBeDefined();
+    expect(lock!.output.amount.find((a) => a.unit === unit)?.quantity).toBe("200000");
+    // The fee reached the treasury, tagged with the policy id.
+    const fee = (await provider.fetchAddressUTxOs(treasury)).find(
+      (u) => u.input.txHash === launch.built.txHash,
+    );
+    expect(fee?.output.plutusData).toBe(`581c${launch.policyId}`);
+
+    // Rejected by the policy: the lock is one token below the floor.
+    await expect(launchpad.launch({ ...atFloors, locked: 199_999n })).rejects.toMatchObject({
+      code: "EVALUATION_FAILED",
     });
-    await create.sign();
-    await create.submit();
-    await waitForTx(provider, create.txHash);
-    const giftUtxo = await contract.getGiftCardUtxo(create.txHash);
-    expect(giftUtxo, "the create tx should produce a gift-card UTxO").toBeDefined();
 
-    // Paused: the redeem validator rejects the spend (script evaluation fails).
-    await setPaused(true);
-    await expect(contract.redeemGiftCard(giftUtxo!)).rejects.toThrow();
+    // Rejected by the policy: the same launch that was accepted, while paused.
+    const proposal = await settings.proposePaused(true);
+    await waitForTx(provider, await signAndSubmit(proposal.built));
+    await waitUntil(provider, proposal.applyAfter);
+    await waitForTx(provider, await signAndSubmit(await settings.apply()));
+    expect((await settings.read()).current.paused).toBe(true);
+    await expect(launchpad.launch(atFloors)).rejects.toMatchObject({
+      code: "EVALUATION_FAILED",
+    });
 
-    // Unpaused: redeeming works again.
-    await setPaused(false);
-    const redeem = await contract.redeemGiftCard(giftUtxo!);
-    await redeem.sign();
-    await redeem.submit();
-    await waitForTx(provider, redeem.txHash);
-    expect(redeem.txHash).toMatch(/^[0-9a-f]{64}$/);
+    // The beneficiary claims what has vested a minute into the schedule; the
+    // rest stays locked under the same datum.
+    const datum = decodeVestingDatum(lock!.output.plutusData!);
+    await waitUntil(provider, datum.startTime + 60_000);
+    const claim = await launchpad.claim(lock!);
+    await waitForTx(provider, await signAndSubmit(claim), address);
+    const remainder = await launchpad.getLockUtxo(claim.txHash);
+    const left = BigInt(remainder?.output.amount.find((a) => a.unit === unit)?.quantity ?? "0");
+    expect(left).toBeGreaterThan(0n);
+    expect(left).toBeLessThan(200_000n);
+    expect(decodeVestingDatum(remainder!.output.plutusData!)).toEqual(datum);
   }, 600_000);
 });

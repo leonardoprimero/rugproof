@@ -50,21 +50,27 @@ just test-off-chain
 
 ## contracts-library (beta)
 
-The gift card is gated by a **Settings** instance from IOG's [contracts-library](https://github.com/input-output-hk/contracts-library): while its `pause_protocol` flag is `true`, no gift card can be redeemed. The Settings validator ships precompiled in `@contracts-library/meshjs`, so it isn't in `blueprint/plutus.json`. Drive it from the off-chain component, launching Settings before creating any gift card:
+The `launch` minting policy (see [`spec/launch.md`](spec/launch.md)) builds on two validators from IOG's [contracts-library](https://github.com/input-output-hk/contracts-library):
+
+- **Linear vesting**: a token can only be minted if, in the same transaction, the team's share is locked in it for at least the launchpad's floors.
+- **Settings**: holds the launch fee, the treasury it goes to and a `pause_protocol` flag; while the flag is `true`, no token can be launched.
+
+Both ship precompiled in `@contracts-library/meshjs`, so they aren't in `blueprint/plutus.json`. Drive the launchpad from the off-chain component, deploying it before launching any token:
 
 ```bash
-just -f off-chain/Justfile settings-init          # launch Settings (unpaused); saves settings.json
-just -f off-chain/Justfile create <name> <lovelace>
-just -f off-chain/Justfile pause                  # redeeming now fails
+# Settings with a 5 ADA fee to <treasury>; every launch locks >= 20% for >= 180 days.
+just -f off-chain/Justfile settings-init 5000000 <treasury> 2000 15552000000   # saves launchpad.json
+just -f off-chain/Justfile launch <name> <supply> <locked> <vesting_ms>
+just -f off-chain/Justfile claim <launch-or-claim-tx-hash>                     # claim what has vested
+just -f off-chain/Justfile pause                                               # launching now fails
 just -f off-chain/Justfile unpause
-just -f off-chain/Justfile redeem <create-tx-hash>
 ```
 
 The library is pre-release and not audited: its behavior and script hashes may change between v0.x versions.
 
 ## Devnet: Yaci DevKit
 
-The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test, and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
+The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test and the off-chain end-to-end test (Settings, a launch at the floors, launches rejected below the floor and while paused, a claim), and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
 
 ```bash
 just test-integration
