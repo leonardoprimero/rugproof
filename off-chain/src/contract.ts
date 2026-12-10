@@ -1,6 +1,7 @@
 import {
   applyParamsToScript,
   type BuiltTx,
+  type Data,
   deserializeAddress,
   deserializeDatum,
   mConStr0,
@@ -42,6 +43,7 @@ import {
   VESTING_HASH,
 } from "./core.js";
 import {
+  BUY_TTL_MS,
   buyParts,
   closeParts,
   decodeSaleDatum,
@@ -49,9 +51,9 @@ import {
   findSaleUtxo,
   isProceedsLockDatum,
   type MintedSale,
-  openSaleDatum,
   proceedsAddress,
   type PurchaseQuote,
+  type PurchaseSchedule,
   type SaleDatum,
   saleAddress,
   saleDatumToData,
@@ -100,27 +102,54 @@ export const LAUNCH_TTL_MS = 180_000;
 
 /**
  * The anti-rug floors of a launchpad: every token it launches locks at least
- * `minLockedBps` of its supply for at least `minVestingMs`. They are parameters
- * of the `launch` policy, so they are part of every policy id.
+ * `minLockedBps` of its supply for at least `minVestingMs`, and puts the rest
+ * up for sale at a price raising at least `minRaise` if it sells out, opening
+ * at least `minSaleDelayMs` after the launch, in purchases of at most
+ * `maxBuyBps` of the sale. They are parameters of the `launch` policy, so they
+ * are part of every policy id.
  */
 export type LaunchFloors = {
   /** Minimum share of the supply that must be locked, in basis points. */
   minLockedBps: number;
-  /** Minimum vesting duration, in milliseconds. */
+  /** Minimum vesting duration of the team lock and of every proceeds lock, in ms. */
   minVestingMs: number;
+  /** Minimum lovelace a sale raises if it sells out (`price * for_sale`). */
+  minRaise: number;
+  /** Minimum time between a launch's validity upper bound and its sale's opening, in ms. */
+  minSaleDelayMs: number;
+  /** Largest purchase per transaction, in basis points of the units for sale (1..10_000). */
+  maxBuyBps: number;
 };
 
 /**
  * Throws unless the floors guarantee something and can be met: a whole share
- * in `(0, 10_000]` bps and a whole, positive duration.
+ * in `(0, 10_000]` bps, a whole, positive duration, a whole, non-negative
+ * minimum raise (lovelace) and sale delay (ms), and a whole purchase cap in
+ * `[1, 10_000]` bps.
  */
 export function assertValidFloors(floors: LaunchFloors): void {
-  const { minLockedBps, minVestingMs } = floors;
-  const whole = Number.isSafeInteger(minLockedBps) && Number.isSafeInteger(minVestingMs);
-  if (!(whole && minLockedBps > 0 && minLockedBps <= Number(BPS_DENOMINATOR) && minVestingMs > 0)) {
+  const { minLockedBps, minVestingMs, minRaise, minSaleDelayMs, maxBuyBps } = floors;
+  const bps = Number(BPS_DENOMINATOR);
+  const whole = [minLockedBps, minVestingMs, minRaise, minSaleDelayMs, maxBuyBps].every(
+    (n) => Number.isSafeInteger(n),
+  );
+  if (
+    !(
+      whole &&
+      minLockedBps > 0 &&
+      minLockedBps <= bps &&
+      minVestingMs > 0 &&
+      minRaise >= 0 &&
+      minSaleDelayMs >= 0 &&
+      maxBuyBps >= 1 &&
+      maxBuyBps <= bps
+    )
+  ) {
     throw new Error(
-      `Invalid floors: need whole numbers with 0 < minLockedBps <= ${BPS_DENOMINATOR} and minVestingMs > 0, ` +
-        `got ${minLockedBps} bps and ${minVestingMs} ms`,
+      `Invalid floors: need whole numbers with 0 < minLockedBps <= ${bps}, minVestingMs > 0, ` +
+        `minRaise >= 0, minSaleDelayMs >= 0 and 1 <= maxBuyBps <= ${bps}; got ` +
+        `${minLockedBps} bps, ${minVestingMs} ms, ${minRaise} lovelace, ${minSaleDelayMs} ms ` +
+        `and ${maxBuyBps} bps`,
     );
   }
 }
@@ -146,6 +175,24 @@ export type LaunchpadDeployment = {
 export type OutRef = { txHash: string; outputIndex: number };
 
 /**
+ * The parameters of the `launch` validator, in the order it takes them. The
+ * one place the list is written down: `launchPolicy` applies them by these
+ * names, and a unit test checks them against the bundled blueprint.
+ */
+export const LAUNCH_PARAMETERS = [
+  "settings_policy",
+  "settings_token_name",
+  "vesting_hash",
+  "sale_hash",
+  "min_locked_bps",
+  "min_vesting_ms",
+  "min_raise",
+  "min_sale_delay_ms",
+  "max_buy_bps",
+  "utxo_ref",
+] as const;
+
+/**
  * The `launch` policy of the launchpad (`settings`, `floors`, `saleHash`)
  * bound to the one-shot UTxO `utxoRef`, and its policy id. Pure: a verifier
  * recomputes a token's policy id with it from the launch transaction's
@@ -157,15 +204,22 @@ export function launchPolicy(
   utxoRef: OutRef,
   saleHash: string = saleValidator().hash,
 ): { script: PlutusScript; policyId: string } {
-  const code = applyParamsToScript(getBundledValidator(), [
-    settings.policyId,
-    settings.tokenName,
-    VESTING_HASH,
-    saleHash,
-    BigInt(floors.minLockedBps),
-    BigInt(floors.minVestingMs),
-    mConStr0([utxoRef.txHash, utxoRef.outputIndex]),
-  ]);
+  const params: Record<(typeof LAUNCH_PARAMETERS)[number], Data> = {
+    settings_policy: settings.policyId,
+    settings_token_name: settings.tokenName,
+    vesting_hash: VESTING_HASH,
+    sale_hash: saleHash,
+    min_locked_bps: BigInt(floors.minLockedBps),
+    min_vesting_ms: BigInt(floors.minVestingMs),
+    min_raise: BigInt(floors.minRaise),
+    min_sale_delay_ms: BigInt(floors.minSaleDelayMs),
+    max_buy_bps: BigInt(floors.maxBuyBps),
+    utxo_ref: mConStr0([utxoRef.txHash, utxoRef.outputIndex]),
+  };
+  const code = applyParamsToScript(
+    getBundledValidator(),
+    LAUNCH_PARAMETERS.map((name) => params[name]),
+  );
   return {
     script: { code, version: LANGUAGE_VERSION },
     policyId: resolveScriptHash(code, LANGUAGE_VERSION),
@@ -195,10 +249,7 @@ export type LaunchInput = {
   supply: bigint;
   /** How much of the supply to lock in vesting. The rest goes to the public sale. */
   locked: bigint;
-  /**
-   * How long the lock vests for, in ms, from the end of the validity range.
-   * The sale's proceeds vest on the same schedule.
-   */
+  /** How long the lock vests for, in ms, from the end of the validity range. */
   vestingMs: number;
   /**
    * Who claims the lock as it vests. It is also the lock's `locker`, the only
@@ -208,9 +259,26 @@ export type LaunchInput = {
   beneficiary: Credential;
   /**
    * Sale price, in lovelace per unit of the token. Must be positive unless the
-   * lock takes the whole supply (then there is no sale).
+   * lock takes the whole supply (then there is no sale), and selling out must
+   * raise at least the launchpad's `minRaise`: `price * (supply - locked) >=
+   * minRaise`.
    */
   price: bigint;
+  /**
+   * How long after the end of the launch's validity range the sale opens, in
+   * ms. At least the launchpad's `minSaleDelayMs`, which is the default.
+   */
+  saleDelayMs?: number;
+  /**
+   * How long every purchase's proceeds vest, in ms, from the purchase. At
+   * least the launchpad's `minVestingMs`; by default the lock's `vestingMs`.
+   */
+  proceedsDuration?: number;
+  /**
+   * When the beneficiary may close the sale and take back the unsold units
+   * (POSIX ms). No earlier than the lock's end, which is the default.
+   */
+  closeAfter?: number;
 };
 
 export type LaunchTokenParams = LaunchInput & {
@@ -234,15 +302,91 @@ export type LaunchTokenParams = LaunchInput & {
   networkId: number;
 };
 
+/** The sale terms a launch would open, before its policy id is known. */
+export type SaleTerms = Omit<SaleDatum, "policyId" | "assetName">;
+
+/**
+ * The terms of the sale a launch opens with `rest = supply - locked` units
+ * (see `LaunchInput` for the defaults), or undefined when the lock takes the
+ * whole supply. Throws, before anything is built, for terms the `launch`
+ * policy would reject: no positive price, a raise below `minRaise`, a sale too
+ * small for one unit per purchase at `maxBuyBps`, an opening sooner than
+ * `minSaleDelayMs` after `validUntil`, a proceeds duration below
+ * `minVestingMs`, or a close before the lock's end.
+ */
+export function saleTerms(
+  input: LaunchInput,
+  floors: LaunchFloors,
+  validUntil: number,
+  settings: { saleFeeBps: number; treasury: string },
+): SaleTerms | undefined {
+  const rest = input.supply - input.locked;
+  if (rest <= 0n) return undefined;
+  if (input.price <= 0n) {
+    throw new Error(`The sale needs a positive price in lovelace per unit, got ${input.price}`);
+  }
+  const raise = input.price * rest;
+  if (raise < BigInt(floors.minRaise)) {
+    throw new Error(
+      `Selling out the ${rest} units on sale at ${input.price} lovelace each raises ${raise} lovelace, ` +
+        `below the launchpad's minimum raise of ${floors.minRaise} lovelace. Raise the price or the units on sale.`,
+    );
+  }
+  if (rest * BigInt(floors.maxBuyBps) < BPS_DENOMINATOR) {
+    throw new Error(
+      `The launchpad caps a purchase at ${floors.maxBuyBps} bps of the sale; ${rest} units on sale ` +
+        "leave less than one unit per purchase. Put more units on sale.",
+    );
+  }
+  const saleDelayMs = input.saleDelayMs ?? floors.minSaleDelayMs;
+  if (!(Number.isSafeInteger(saleDelayMs) && saleDelayMs >= floors.minSaleDelayMs)) {
+    throw new Error(
+      `The sale must open at least ${floors.minSaleDelayMs} ms after the launch, got ${saleDelayMs} ms`,
+    );
+  }
+  const proceedsDuration = input.proceedsDuration ?? input.vestingMs;
+  if (
+    !(
+      Number.isSafeInteger(proceedsDuration) &&
+      proceedsDuration >= floors.minVestingMs &&
+      proceedsDuration > 0
+    )
+  ) {
+    throw new Error(
+      `The proceeds must vest for at least ${floors.minVestingMs} ms, got ${proceedsDuration} ms`,
+    );
+  }
+  const endTime = validUntil + input.vestingMs;
+  const closeAfter = input.closeAfter ?? endTime;
+  if (!(Number.isSafeInteger(closeAfter) && closeAfter >= endTime)) {
+    throw new Error(
+      `The sale may close no earlier than the lock's end (${new Date(endTime).toISOString()}), ` +
+        `got ${closeAfter}`,
+    );
+  }
+  return {
+    price: input.price,
+    forSale: rest,
+    maxBuyBps: floors.maxBuyBps,
+    saleStart: validUntil + saleDelayMs,
+    beneficiary: input.beneficiary,
+    proceedsDuration,
+    closeAfter,
+    feeBps: settings.saleFeeBps,
+    treasury: settings.treasury,
+  };
+}
+
 /**
  * The parts of a launch transaction: spend the seed, mint the supply under the
  * seed's `launch` policy, lock `locked` of it at the vesting script, put the
- * rest (if any) up for sale at the `sale` script, pay the fee tagged with the
- * policy id, and read the Settings UTxO. The validity range ends at
- * `validUntil`, where the vesting schedule and the proceeds schedule start, so
- * the policy sees schedules that cannot have started before the launch. No
- * token goes to the payer. Throws for floors `assertValidFloors` refuses, a
- * lock outside `(0, supply]`, or a sale without a positive price.
+ * rest (if any) up for sale at the `sale` script (see `saleTerms`), pay the
+ * fee tagged with the policy id, and read the Settings UTxO. The validity
+ * range ends at `validUntil`, where the vesting schedule starts, so the policy
+ * sees a schedule that cannot have started before the launch; the sale opens
+ * `saleDelayMs` later. No token goes to the payer. Throws for floors
+ * `assertValidFloors` refuses, a lock outside `(0, supply]`, or sale terms
+ * `saleTerms` refuses.
  */
 export function launchTokenParts(p: LaunchTokenParams): {
   parts: PartEntry[];
@@ -253,22 +397,11 @@ export function launchTokenParts(p: LaunchTokenParams): {
     throw new Error(`Lock between 1 and the supply (${p.supply}), got ${p.locked}`);
   }
   const rest = p.supply - p.locked;
-  if (rest > 0n && p.price <= 0n) {
-    throw new Error(`The sale needs a positive price in lovelace per unit, got ${p.price}`);
-  }
+  const terms = saleTerms(p, p.floors, p.validUntil, p);
   const { script, policyId } = launchPolicy(p.settings, p.floors, p.seed.input);
   const assetName = stringToHex(p.tokenName);
   const endTime = p.validUntil + p.vestingMs;
-  const sale = openSaleDatum({
-    policyId,
-    assetName,
-    price: p.price,
-    beneficiary: p.beneficiary,
-    startTime: p.validUntil,
-    endTime,
-    saleFeeBps: p.saleFeeBps,
-    treasury: p.treasury,
-  });
+  const sale: SaleDatum | undefined = terms && { policyId, assetName, ...terms };
   const parts = [
     spend.pubKey({ utxo: p.seed, label: "seed" }),
     mint.plutus({
@@ -291,7 +424,7 @@ export function launchTokenParts(p: LaunchTokenParams): {
       minUtxoLovelace: 0n,
     }),
     // The sale holds the rest of the supply; the builder adds its min-ada.
-    rest > 0n &&
+    sale !== undefined &&
       output({
         address: saleAddress(p.networkId),
         value: [{ unit: policyId + assetName, quantity: rest.toString() }],
@@ -305,7 +438,7 @@ export function launchTokenParts(p: LaunchTokenParams): {
       label: "fee",
     }),
     referenceInput({ utxo: p.settingsUtxo, label: "settings" }),
-    validity({ until: p.validUntil }),
+    validity({ until: p.validUntil, label: "validity" }),
   ];
   return { parts, policyId };
 }
@@ -537,25 +670,44 @@ export class Launchpad {
 
   /**
    * Build a purchase of `amount` units from a sale, given by the token's
-   * policy id or by the sale UTxO itself (see `buyParts`). The wallet pays the
-   * proceeds lock, the fee and the transaction fee, and receives the units.
-   * Returns the built, UNSIGNED transaction, what it pays, and the sale it
+   * policy id or by the sale UTxO itself (see `buyParts`), valid from `now`
+   * (default: the chain's) for `ttlMs` (default `BUY_TTL_MS`). The wallet pays
+   * the proceeds lock, the fee and the transaction fee, and receives the
+   * units. Throws before the sale opens, naming the opening time, and for an
+   * amount above the per-purchase cap. Returns the built, UNSIGNED
+   * transaction, what it pays, when its proceeds vest, and the sale it
    * spends. Check the token with `verifyLaunch` before buying.
    */
   buy = async (
     target: string | UTxO,
     amount: bigint,
-  ): Promise<{ built: BuiltTx; quote: PurchaseQuote; sale: SaleState }> => {
+    options: { now?: number; ttlMs?: number } = {},
+  ): Promise<{
+    built: BuiltTx;
+    quote: PurchaseQuote;
+    schedule: PurchaseSchedule;
+    sale: SaleState;
+  }> => {
     const sale = await this.saleOf(target);
+    const now = options.now ?? (await chainTime(this.input.provider));
+    if (now < sale.datum.saleStart) {
+      throw new Error(
+        `The sale opens at ${new Date(sale.datum.saleStart).toISOString()} ` +
+          `(it is ${new Date(now).toISOString()} on chain). Buy at or after the opening time.`,
+      );
+    }
     const { params } = await this.builder.chain();
-    const { parts, quote } = buyParts({
+    const { parts, quote, schedule } = buyParts({
       saleUtxo: sale.utxo,
       sale: sale.datum,
       amount,
       coinsPerUtxoSize: params.coinsPerUtxoSize,
+      network: this.input.network,
+      validFrom: now,
+      validUntil: now + (options.ttlMs ?? BUY_TTL_MS),
     });
     const built = await this.builder.build(parts, { payer: this.input.wallet });
-    return { built, quote, sale };
+    return { built, quote, schedule, sale };
   };
 
   /**
@@ -572,8 +724,11 @@ export class Launchpad {
 
   /**
    * The proceeds locks of a sale still at the vesting script: ada only, for
-   * its beneficiary, on its proceeds schedule, at the vesting address with the
-   * stake credential of the sale's `address`. Claim each with `claim`.
+   * its beneficiary, vesting over its proceeds duration, at the vesting
+   * address with the stake credential of the sale's `address`. Claim each with
+   * `claim`. Another sale with the same beneficiary and proceeds duration
+   * locks at the same address under the same shape; tell them apart by the
+   * transaction that created each lock if that matters.
    */
   getProceedsLocks = async (sale: { address: string; datum: SaleDatum }): Promise<UTxO[]> => {
     const utxos = await this.input.provider.fetchAddressUTxOs(proceedsAddress(sale.address));
@@ -587,8 +742,8 @@ export class Launchpad {
    * Build the transaction that closes a sale (see `closeParts`), given by
    * policy id or by its UTxO, valid from `now` (default: the chain's). The
    * wallet must be the beneficiary; it receives the unsold tokens and the
-   * sale's ada. Throws before `proceedsEnd`, when the validator would reject
-   * it. Returns the built, UNSIGNED transaction.
+   * sale's ada. Throws at or before `closeAfter`, when the validator would
+   * reject it. Returns the built, UNSIGNED transaction.
    */
   close = async (
     target: string | UTxO,
@@ -597,9 +752,9 @@ export class Launchpad {
   ): Promise<{ built: BuiltTx; sale: SaleState }> => {
     const sale = await this.saleOf(target);
     const validFrom = now ?? (await chainTime(this.input.provider));
-    if (validFrom <= sale.datum.proceedsEnd) {
+    if (validFrom <= sale.datum.closeAfter) {
       throw new Error(
-        `The sale can only be closed after ${new Date(sale.datum.proceedsEnd).toISOString()}.`,
+        `The sale can only be closed after ${new Date(sale.datum.closeAfter).toISOString()}.`,
       );
     }
     const parts = closeParts({ saleUtxo: sale.utxo, sale: sale.datum, validFrom, authorizer });

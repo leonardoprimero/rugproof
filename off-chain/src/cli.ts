@@ -32,13 +32,13 @@ import { verifyLaunch } from "./verify.js";
 // "pre" hooks call scripts/bundle-blueprint.mjs).
 //
 //   npm start                                   # status: blueprint + env + settings
-//   npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> [applyDelayMs]
+//   npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps> [applyDelayMs]
 //   npx tsx src/cli.ts pause | unpause           # propose + apply the pause flag
 //   npx tsx src/cli.ts launch <tokenName> <supply> <locked> <vestingMs> <price>
 //   npx tsx src/cli.ts claim <txHash>            # claim what a lock has vested
-//   npx tsx src/cli.ts buy <policyId> <amount>   # buy from a token's public sale
+//   npx tsx src/cli.ts buy <policyId> <amount>   # buy from a token's public sale (once it opens)
 //   npx tsx src/cli.ts claim-proceeds <policyId> # claim the sale's vested ada
-//   npx tsx src/cli.ts close <policyId>          # after the proceeds vest: take the unsold tokens
+//   npx tsx src/cli.ts close <policyId>          # after the close time: take the unsold tokens
 
 async function printStatus(): Promise<void> {
   if (!hasBundledBlueprint()) {
@@ -62,13 +62,17 @@ async function printStatus(): Promise<void> {
   if (deployment === null) {
     console.log("Environment ready. No launchpad yet; deploy one with:");
     console.log(
-      "  npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs>",
+      "  npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps>",
     );
     return;
   }
   const { floors } = deployment;
   console.log(
     `Floors: lock >= ${floors.minLockedBps} bps of the supply for >= ${floors.minVestingMs} ms`,
+  );
+  console.log(
+    `  sale: raises >= ${floors.minRaise} lovelace if sold out, opens >= ${floors.minSaleDelayMs} ms ` +
+      `after the launch, <= ${floors.maxBuyBps} bps of it per purchase`,
   );
   const { settings } = await createLaunchpadFromEnv({ env: env.env, deployment });
   try {
@@ -168,7 +172,8 @@ async function settingsInit(
   console.log(`  tx: ${txHash}`);
   console.log(
     `  floors: ${floors.minLockedBps} bps locked for ${floors.minVestingMs} ms; ` +
-      `saved to ${DEPLOYMENT_FILE}.`,
+      `sale raising >= ${floors.minRaise} lovelace, opening >= ${floors.minSaleDelayMs} ms ` +
+      `after launch, <= ${floors.maxBuyBps} bps per purchase; saved to ${DEPLOYMENT_FILE}.`,
   );
 }
 
@@ -240,7 +245,13 @@ async function launch(
 
   console.log(`Launched "${tokenName}": ${supply} minted, ${locked} locked for ${vestingMs} ms.`);
   if (supply > locked) {
+    const sale = await launchpad.getSaleUtxo(txHash);
     console.log(`  on sale: ${supply - locked} at ${price} lovelace each`);
+    if (sale !== undefined) {
+      const { saleStart, closeAfter, maxBuyBps } = sale.datum;
+      console.log(`  opens: ${new Date(saleStart).toISOString()}, at most ${maxBuyBps} bps per purchase`);
+      console.log(`  closable by you after: ${new Date(closeAfter).toISOString()}`);
+    }
   }
   console.log(`  policy id: ${policyId}`);
   console.log(`  tx: ${txHash}`);
@@ -284,13 +295,17 @@ async function buy(policyId: string, amount: bigint): Promise<void> {
   const topped = await topupOnDevnet(provider, address, "10000");
   if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
 
-  const { built, quote, sale } = await launchpad.buy(policyId, amount);
+  // Refuses before the sale opens, naming the opening time.
+  const { built, quote, schedule, sale } = await launchpad.buy(policyId, amount);
   await built.sign();
   await built.submit();
   await waitForTx(provider, built.txHash, address);
 
   console.log(`Bought ${amount} units at ${sale.datum.price} lovelace each.`);
-  console.log(`  locked for the team: ${quote.proceeds} lovelace, vesting until ${new Date(sale.datum.proceedsEnd).toISOString()}`);
+  console.log(
+    `  locked for the team: ${quote.proceeds} lovelace, vesting from ` +
+      `${new Date(schedule.startTime).toISOString()} to ${new Date(schedule.endTime).toISOString()}`,
+  );
   console.log(`  fee to the launchpad: ${quote.fee} lovelace`);
   console.log(`  tx: ${built.txHash}`);
 }
@@ -348,15 +363,19 @@ async function main(): Promise<void> {
       await printStatus();
       break;
     case "settings-init": {
-      if (args.length < 5) {
+      if (args.length < 8) {
         throw new Error(
-          "usage: settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> [applyDelayMs]",
+          "usage: settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps> [applyDelayMs]",
         );
       }
       const saleFeeBps = safeNumber("saleFeeBps", args[2]);
-      const floors = {
+      // The floors, in the order the launch policy takes them.
+      const floors: LaunchFloors = {
         minLockedBps: safeNumber("minLockedBps", args[3]),
         minVestingMs: safeNumber("minVestingMs", args[4]),
+        minRaise: safeNumber("minRaise", args[5]),
+        minSaleDelayMs: safeNumber("minSaleDelayMs", args[6]),
+        maxBuyBps: safeNumber("maxBuyBps", args[7]),
       };
       // Refuse values no launch could use before paying to deploy them.
       assertValidSaleFee(saleFeeBps);
@@ -366,7 +385,7 @@ async function main(): Promise<void> {
         args[1]!,
         saleFeeBps,
         floors,
-        safeNumber("applyDelayMs", args[5] ?? "0"),
+        safeNumber("applyDelayMs", args[8] ?? "0"),
       );
       break;
     }

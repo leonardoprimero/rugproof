@@ -7,11 +7,14 @@ import {
   mConStr1,
   minCoin,
   output,
+  type NetworkInput,
   type PartEntry,
   scriptAddress,
   serializeAddressObj,
   serializePlutusScript,
+  slotAt,
   spend,
+  timeAt,
   type UTxO,
   validity,
 } from "@meshsdk/core";
@@ -57,11 +60,18 @@ export type SaleDatum = {
   assetName: string;
   /** Lovelace per unit of the token. */
   price: bigint;
+  /** Units put up for sale at launch: the supply less the team lock. */
+  forSale: bigint;
+  /** Largest purchase per transaction, in basis points of `forSale`. */
+  maxBuyBps: number;
+  /** No purchase before this time (POSIX ms). */
+  saleStart: number;
   /** Receives the proceeds (through vesting) and may close the sale. */
   beneficiary: Credential;
-  /** The proceeds of every purchase vest linearly over this window (POSIX ms). */
-  proceedsStart: number;
-  proceedsEnd: number;
+  /** Every purchase's proceeds vest over exactly this many ms, from the purchase. */
+  proceedsDuration: number;
+  /** The sale may be closed only after this time (POSIX ms). */
+  closeAfter: number;
   /** Fee on every purchase, in basis points of its cost, paid on top. */
   feeBps: number;
   /** Bech32 address the purchase fee goes to. */
@@ -69,67 +79,105 @@ export type SaleDatum = {
 };
 
 /**
- * `SaleDatum` as Plutus data: `Constr 0 [policy_id, asset_name, price,
- * beneficiary, proceeds_start, proceeds_end, fee_bps, treasury]`.
+ * The fields of the on-chain `SaleDatum` (`Constr 0`), in order. The one
+ * place the layout is written down: `saleDatumToData` and `decodeSaleDatum`
+ * encode and decode by these names, and a unit test checks them against the
+ * bundled blueprint.
  */
+export const SALE_DATUM_FIELDS = [
+  "policy_id",
+  "asset_name",
+  "price",
+  "for_sale",
+  "max_buy_bps",
+  "sale_start",
+  "beneficiary",
+  "proceeds_duration",
+  "close_after",
+  "fee_bps",
+  "treasury",
+] as const;
+
+type SaleDatumField = (typeof SALE_DATUM_FIELDS)[number];
+
+/** `SaleDatum` as Plutus data: `Constr 0` of `SALE_DATUM_FIELDS`. */
 export function saleDatumToData(d: SaleDatum): Data {
-  return mConStr0([
-    d.policyId,
-    d.assetName,
-    d.price,
-    credentialToData(d.beneficiary),
-    d.proceedsStart,
-    d.proceedsEnd,
-    d.feeBps,
-    addressToData(d.treasury),
-  ]);
+  const fields: Record<SaleDatumField, Data> = {
+    policy_id: d.policyId,
+    asset_name: d.assetName,
+    price: d.price,
+    for_sale: d.forSale,
+    max_buy_bps: d.maxBuyBps,
+    sale_start: d.saleStart,
+    beneficiary: credentialToData(d.beneficiary),
+    proceeds_duration: d.proceedsDuration,
+    close_after: d.closeAfter,
+    fee_bps: d.feeBps,
+    treasury: addressToData(d.treasury),
+  };
+  return mConStr0(SALE_DATUM_FIELDS.map((name) => fields[name]));
 }
 
 /**
  * Decode a sale UTxO's inline datum (the inverse of `saleDatumToData`).
  * `networkId` is the network of the treasury address, which the on-chain
- * value does not carry.
+ * value does not carry. Throws for data of another shape, including the
+ * datum of an earlier sale validator with other fields.
  */
 export function decodeSaleDatum(datumCbor: string, networkId: number): SaleDatum {
   const json = deserializeDatum<PlutusJson>(datumCbor);
-  const fields = json.fields ?? [];
-  const [policyId, assetName, price, beneficiary, start, end, feeBps, treasury] = fields;
+  const list = json.fields ?? [];
+  if (constrIndex(json) !== 0 || list.length !== SALE_DATUM_FIELDS.length) {
+    throw new Error("Not a sale datum");
+  }
+  const f = Object.fromEntries(SALE_DATUM_FIELDS.map((name, i) => [name, list[i]])) as Record<
+    SaleDatumField,
+    PlutusJson | undefined
+  >;
   if (
-    constrIndex(json) !== 0 ||
-    fields.length !== 8 ||
-    policyId?.bytes === undefined ||
-    assetName?.bytes === undefined ||
-    constrIndex(treasury) !== 0
+    f.policy_id?.bytes === undefined ||
+    f.asset_name?.bytes === undefined ||
+    constrIndex(f.treasury) !== 0
   ) {
     throw new Error("Not a sale datum");
   }
   return {
-    policyId: policyId.bytes,
-    assetName: assetName.bytes,
-    price: decodeInt(price, "sale datum"),
-    beneficiary: decodeCredential(beneficiary),
-    proceedsStart: decodeSafeInt(start, "sale datum"),
-    proceedsEnd: decodeSafeInt(end, "sale datum"),
-    feeBps: decodeSafeInt(feeBps, "sale datum"),
-    treasury: serializeAddressObj(treasury as never, networkId),
+    policyId: f.policy_id.bytes,
+    assetName: f.asset_name.bytes,
+    price: decodeInt(f.price, "sale datum"),
+    forSale: decodeInt(f.for_sale, "sale datum"),
+    maxBuyBps: decodeSafeInt(f.max_buy_bps, "sale datum"),
+    saleStart: decodeSafeInt(f.sale_start, "sale datum"),
+    beneficiary: decodeCredential(f.beneficiary),
+    proceedsDuration: decodeSafeInt(f.proceeds_duration, "sale datum"),
+    closeAfter: decodeSafeInt(f.close_after, "sale datum"),
+    feeBps: decodeSafeInt(f.fee_bps, "sale datum"),
+    treasury: serializeAddressObj(f.treasury as never, networkId),
   };
 }
 
 /**
- * The sale datum a launch writes: the token, the price, the team lock's
- * beneficiary, the team lock's schedule for the proceeds (so they vest exactly
- * as long as the team's share, and no earlier than the launch), and the
- * launchpad's sale fee and treasury from Settings.
+ * The sale datum a launch writes: the token, the price, the units for sale,
+ * the launchpad's purchase cap, the opening time, the team lock's
+ * beneficiary, how long every purchase's proceeds vest, when the sale may be
+ * closed, and the launchpad's sale fee and treasury from Settings.
  */
 export function openSaleDatum(p: {
   policyId: string;
   assetName: string;
   price: bigint;
+  /** The supply less the team lock. */
+  forSale: bigint;
+  /** The launchpad's `maxBuyBps`. */
+  maxBuyBps: number;
+  /** Opening time (POSIX ms). */
+  saleStart: number;
   /** The team lock's beneficiary. */
   beneficiary: Credential;
-  /** The team lock's schedule (POSIX ms). */
-  startTime: number;
-  endTime: number;
+  /** Proceeds vesting duration (ms), from each purchase. */
+  proceedsDuration: number;
+  /** Close time (POSIX ms), no earlier than the team lock's end. */
+  closeAfter: number;
   /** Settings `sale_fee_bps` and `treasury`. */
   saleFeeBps: number;
   treasury: string;
@@ -138,9 +186,12 @@ export function openSaleDatum(p: {
     policyId: p.policyId,
     assetName: p.assetName,
     price: p.price,
+    forSale: p.forSale,
+    maxBuyBps: p.maxBuyBps,
+    saleStart: p.saleStart,
     beneficiary: p.beneficiary,
-    proceedsStart: p.startTime,
-    proceedsEnd: p.endTime,
+    proceedsDuration: p.proceedsDuration,
+    closeAfter: p.closeAfter,
     feeBps: p.saleFeeBps,
     treasury: p.treasury,
   };
@@ -225,22 +276,40 @@ export function saleFee(cost: bigint, feeBps: number): bigint {
 }
 
 /**
+ * The most units one purchase may take: `max_buy_bps` of the units put up for
+ * sale, rounded down (the `sale` validator checks `amount * 10_000 <=
+ * for_sale * max_buy_bps`).
+ */
+export function maxPurchase(sale: Pick<SaleDatum, "forSale" | "maxBuyBps">): bigint {
+  return (sale.forSale * BigInt(sale.maxBuyBps)) / BPS_DENOMINATOR;
+}
+
+/**
  * The vesting datum a purchase locks `total` lovelace under: ada only, for the
  * sale's beneficiary, who is also the locker (nobody else can ever recover
- * it), on the sale's proceeds schedule, recoverable only after it ends.
+ * it), vesting over exactly the sale's proceeds duration from `startTime` (the
+ * purchase's validity upper bound), recoverable only after it ends.
  */
-export function proceedsLockDatum(sale: SaleDatum, total: bigint): VestingDatum {
+export function proceedsLockDatum(
+  sale: Pick<SaleDatum, "beneficiary" | "proceedsDuration">,
+  total: bigint,
+  startTime: number,
+): VestingDatum {
+  const endTime = startTime + sale.proceedsDuration;
   return {
     beneficiary: sale.beneficiary,
     locker: sale.beneficiary,
     vesting: [{ policyId: "", assetName: "", total }],
-    startTime: sale.proceedsStart,
-    endTime: sale.proceedsEnd,
-    recoveryTime: sale.proceedsEnd + 1,
+    startTime,
+    endTime,
+    recoveryTime: endTime + 1,
   };
 }
 
-/** Is `datum` a proceeds lock of `sale` (any total)? */
+/**
+ * Is `datum` a proceeds lock of `sale` (any total, any start): ada only, for
+ * its beneficiary, locked by it, over exactly its proceeds duration?
+ */
 export function isProceedsLockDatum(datum: VestingDatum, sale: SaleDatum): boolean {
   const [asset] = datum.vesting;
   const same = (a: Credential, b: Credential) => a.kind === b.kind && a.hash === b.hash;
@@ -250,18 +319,20 @@ export function isProceedsLockDatum(datum: VestingDatum, sale: SaleDatum): boole
     asset!.assetName === "" &&
     same(datum.beneficiary, sale.beneficiary) &&
     same(datum.locker, sale.beneficiary) &&
-    datum.startTime === sale.proceedsStart &&
-    datum.endTime === sale.proceedsEnd &&
+    datum.endTime - datum.startTime === sale.proceedsDuration &&
     datum.recoveryTime > datum.endTime
   );
 }
 
 /** The proceeds lock output holding exactly `total` lovelace. */
-function proceedsOutput(sale: SaleDatum, saleAddr: string, total: bigint) {
+function proceedsOutput(sale: SaleDatum, saleAddr: string, total: bigint, startTime: number) {
   return output({
     address: proceedsAddress(saleAddr),
     value: [{ unit: "lovelace", quantity: total.toString() }],
-    datum: { type: "inline", data: vestingDatumToData(proceedsLockDatum(sale, total)) },
+    datum: {
+      type: "inline",
+      data: vestingDatumToData(proceedsLockDatum(sale, total, startTime)),
+    },
     label: "proceeds",
   });
 }
@@ -270,18 +341,22 @@ function proceedsOutput(sale: SaleDatum, saleAddr: string, total: bigint) {
  * The lovelace a purchase that costs `cost` locks: `cost`, or the proceeds
  * lock's min-UTxO when that is higher. The lock holds exactly this much and
  * its datum schedules all of it, so none of it is free at the first claim.
+ * `startTime` is the lock's start (it sizes the datum).
  */
 export function proceedsTotal(
   sale: SaleDatum,
   saleAddr: string,
   cost: bigint,
   coinsPerUtxoSize: number,
+  startTime: number,
 ): bigint {
   // The datum carries the total, so raising it can grow the output: repeat
   // until the total covers the min-UTxO of the output that carries it.
   let total = cost;
   for (;;) {
-    const needed = minCoin(proceedsOutput(sale, saleAddr, total), { coinsPerUtxoSize });
+    const needed = minCoin(proceedsOutput(sale, saleAddr, total, startTime), {
+      coinsPerUtxoSize,
+    });
     if (needed <= total) return total;
     total = needed;
   }
@@ -309,6 +384,20 @@ export function feeTotal(sale: SaleDatum, cost: bigint, coinsPerUtxoSize: number
   return fee > needed ? fee : needed;
 }
 
+/**
+ * The widest validity range a purchase may have, in ms (one day): the `sale`
+ * validator requires the proceeds lock to start no later than this long after
+ * the purchase's lower bound, and the builder starts it at the upper bound.
+ */
+export const MAX_BUY_VALIDITY_MS = 86_400_000;
+
+/**
+ * How long a purchase stays valid by default: a few minutes, enough for block
+ * production and submission. Its proceeds start vesting when this window
+ * closes.
+ */
+export const BUY_TTL_MS = 180_000;
+
 export type BuyParams = {
   /** The sale UTxO being bought from, with its inline datum. */
   saleUtxo: UTxO;
@@ -318,6 +407,23 @@ export type BuyParams = {
   amount: bigint;
   /** The protocol parameter the min-UTxO of the proceeds and fee outputs is computed with. */
   coinsPerUtxoSize: number;
+  /**
+   * The network the transaction is built for. Its slot clock turns the
+   * validity bounds into slots, and the upper-bound slot back into the POSIX
+   * time the ledger shows the script, where the proceeds start vesting.
+   */
+  network: NetworkInput;
+  /**
+   * POSIX ms the purchase is valid from: no earlier than the sale's opening
+   * (`saleStart`), and no later than the chain's current time, or the node
+   * holds the transaction back. Rounded up to a slot.
+   */
+  validFrom: number;
+  /**
+   * POSIX ms the purchase is valid until (default `validFrom + BUY_TTL_MS`),
+   * at most `MAX_BUY_VALIDITY_MS` after `validFrom`. Rounded down to a slot.
+   */
+  validUntil?: number;
 };
 
 /** What a purchase pays, in lovelace. */
@@ -330,6 +436,19 @@ export type PurchaseQuote = {
   fee: bigint;
 };
 
+/** When a purchase is valid, and when its proceeds vest. */
+export type PurchaseSchedule = {
+  /** First slot the purchase is valid in, and its POSIX ms (the script's lower bound). */
+  invalidBefore: number;
+  validFrom: number;
+  /** First slot it is no longer valid in, and its POSIX ms (the script's upper bound). */
+  invalidHereafter: number;
+  validUntil: number;
+  /** The proceeds lock's schedule: from the upper bound, for the sale's proceeds duration. */
+  startTime: number;
+  endTime: number;
+};
+
 /** The quantity of `unit` a UTxO holds. */
 function held(utxo: UTxO, unit: string): bigint {
   return utxo.output.amount
@@ -337,32 +456,112 @@ function held(utxo: UTxO, unit: string): bigint {
     .reduce((sum, a) => sum + BigInt(a.quantity), 0n);
 }
 
+const iso = (time: number) => new Date(time).toISOString();
+
 /**
- * The parts of a purchase of `amount` units (labels "sale", "continuation",
- * "proceeds", "fee"): spend the sale UTxO with `Buy { amount }`; put it back
- * at the same address with the same datum, its lovelace and every token but
- * the units bought; lock the proceeds at the vesting script with the sale's
- * stake credential; pay the fee to the treasury tagged with the policy id.
- * The units bought go to the payer's change. Throws for an amount the sale
- * cannot serve.
+ * The validity range of a purchase and the schedule of its proceeds: the
+ * lower bound at the first slot at or after `validFrom`, the upper bound at
+ * the last slot at or before `validUntil`, and the proceeds vesting from the
+ * POSIX time of the upper-bound slot (what the ledger shows the script) for
+ * the sale's proceeds duration. Throws before the sale opens, for an empty
+ * range, or for one wider than a day.
  */
-export function buyParts(p: BuyParams): { parts: PartEntry[]; quote: PurchaseQuote } {
-  const { saleUtxo, sale, amount } = p;
-  const datumCbor = saleUtxo.output.plutusData;
-  if (datumCbor === undefined) throw new Error("The sale UTxO has no inline datum");
-  const unit = saleUnit(sale);
-  const remaining = held(saleUtxo, unit);
+export function purchaseSchedule(
+  sale: Pick<SaleDatum, "saleStart" | "proceedsDuration">,
+  network: NetworkInput,
+  validFrom: number,
+  validUntil = validFrom + BUY_TTL_MS,
+): PurchaseSchedule {
+  if (validFrom < sale.saleStart) {
+    throw new Error(
+      `The sale opens at ${iso(sale.saleStart)}; a purchase valid from ${iso(validFrom)} ` +
+        "would be rejected. Buy at or after the opening time.",
+    );
+  }
+  const invalidBefore = slotAt(network, validFrom, "up");
+  const invalidHereafter = slotAt(network, validUntil, "down");
+  const from = timeAt(network, invalidBefore);
+  const until = timeAt(network, invalidHereafter);
+  if (invalidHereafter <= invalidBefore) {
+    throw new Error(
+      `A purchase needs a validity range of at least a slot, got ${iso(validFrom)} to ${iso(validUntil)}`,
+    );
+  }
+  if (until - from > MAX_BUY_VALIDITY_MS) {
+    throw new Error(
+      `A purchase may be valid for at most ${MAX_BUY_VALIDITY_MS} ms, got ${until - from} ms`,
+    );
+  }
+  return {
+    invalidBefore,
+    validFrom: from,
+    invalidHereafter,
+    validUntil: until,
+    startTime: until,
+    endTime: until + sale.proceedsDuration,
+  };
+}
+
+/**
+ * Throws unless the `sale` validator would let one purchase take `amount` of
+ * the `remaining` units in a transaction valid over `schedule`: a positive
+ * price, a positive amount no larger than what is left, and no larger than
+ * the per-purchase cap (`maxPurchase`). The schedule's own rules (opening
+ * time, one day at most) are `purchaseSchedule`'s. Every amount rule of the
+ * builder lives here.
+ */
+export function assertPurchase(
+  sale: SaleDatum,
+  remaining: bigint,
+  amount: bigint,
+  schedule: PurchaseSchedule,
+): void {
+  void schedule; // the amount rules do not depend on the time yet
   if (sale.price <= 0n) throw new Error("The sale has no positive price");
   if (amount <= 0n) throw new Error(`Buy a positive amount, got ${amount}`);
   if (amount > remaining) {
     throw new Error(`The sale has ${remaining} units left; cannot buy ${amount}`);
   }
+  const cap = maxPurchase(sale);
+  if (amount > cap) {
+    throw new Error(
+      `One purchase may take at most ${cap} units (${sale.maxBuyBps} bps of the ${sale.forSale} ` +
+        `put up for sale); cannot buy ${amount}`,
+    );
+  }
+}
+
+/**
+ * The parts of a purchase of `amount` units (labels "sale", "continuation",
+ * "proceeds", "fee", "validity"): spend the sale UTxO with `Buy { amount }`;
+ * put it back at the same address with the same datum, its lovelace and every
+ * token but the units bought; lock the proceeds at the vesting script with
+ * the sale's stake credential, vesting from the purchase's upper bound for the
+ * sale's proceeds duration; pay the fee to the treasury tagged with the policy
+ * id; set the validity range (`purchaseSchedule`). The units bought go to the
+ * payer's change. Throws for an amount the sale cannot serve, above the
+ * per-purchase cap, or before the sale opens.
+ *
+ * The rules are checked against `sale`; the continuation copies the datum of
+ * `saleUtxo` byte for byte.
+ */
+export function buyParts(p: BuyParams): {
+  parts: PartEntry[];
+  quote: PurchaseQuote;
+  schedule: PurchaseSchedule;
+} {
+  const { saleUtxo, sale, amount } = p;
+  const datumCbor = saleUtxo.output.plutusData;
+  if (datumCbor === undefined) throw new Error("The sale UTxO has no inline datum");
+  const unit = saleUnit(sale);
+  const schedule = purchaseSchedule(sale, p.network, p.validFrom, p.validUntil);
+  assertPurchase(sale, held(saleUtxo, unit), amount, schedule);
 
   const saleAddr = saleUtxo.output.address;
   const cost = purchaseCost(sale, amount);
   const quote: PurchaseQuote = {
     cost,
-    proceeds: proceedsTotal(sale, saleAddr, cost, p.coinsPerUtxoSize),
+    proceeds: proceedsTotal(sale, saleAddr, cost, p.coinsPerUtxoSize, schedule.startTime),
     fee: feeTotal(sale, cost, p.coinsPerUtxoSize),
   };
 
@@ -387,10 +586,17 @@ export function buyParts(p: BuyParams): { parts: PartEntry[]; quote: PurchaseQuo
       datum: { type: "inline", data: { type: "CBOR", content: datumCbor } },
       label: "continuation",
     }),
-    proceedsOutput(sale, saleAddr, quote.proceeds),
+    proceedsOutput(sale, saleAddr, quote.proceeds, schedule.startTime),
     sale.feeBps > 0 && feeOutput(sale, quote.fee),
+    // Slots, not times: the proceeds schedule above is the upper-bound slot's
+    // time, so the bounds must be exactly these slots.
+    validity({
+      invalidBefore: schedule.invalidBefore,
+      invalidHereafter: schedule.invalidHereafter,
+      label: "validity",
+    }),
   ];
-  return { parts, quote };
+  return { parts, quote, schedule };
 }
 
 export type CloseParams = {
@@ -400,7 +606,7 @@ export type CloseParams = {
   sale: SaleDatum;
   /**
    * POSIX ms the transaction is valid from. The `sale` validator accepts
-   * `Close` only when this is after `proceedsEnd`.
+   * `Close` only when this is after `closeAfter`.
    */
   validFrom: number;
   /** Required only when the beneficiary is a script credential (withdraw-0). */
@@ -411,7 +617,7 @@ export type CloseParams = {
  * The parts of a close: spend the sale UTxO with `Close`, authorised by the
  * beneficiary, valid from `validFrom`. The unsold tokens and the sale's ada go
  * to the payer's change. Builds whatever `validFrom` is; the validator rejects
- * it at or before `proceedsEnd` (see `Launchpad.close`, which refuses early).
+ * it at or before `closeAfter` (see `Launchpad.close`, which refuses early).
  */
 export function closeParts(p: CloseParams): PartEntry[] {
   return [
@@ -422,7 +628,7 @@ export function closeParts(p: CloseParams): PartEntry[] {
       label: "sale",
     }),
     authorizationParts(p.sale.beneficiary, p.authorizer),
-    validity({ from: p.validFrom }),
+    validity({ from: p.validFrom, label: "validity" }),
   ];
 }
 
@@ -501,12 +707,70 @@ export function sameDatum(utxo: UTxO, datumCbor: string): boolean {
 /** How many purchases back `findSaleUtxos` follows a sale by default. */
 export const MAX_SALE_HOPS = 1_000;
 
+/** A redeemer of a transaction, as Blockfrost's `txs/{hash}/redeemers` lists it. */
+export type ChainTxRedeemer = {
+  tx_index: number;
+  purpose: string;
+  script_hash: string;
+  redeemer_data_hash: string;
+};
+
+/**
+ * Did transaction `txHash` spend its one sale-script input with `Buy`? Reads
+ * the transaction's redeemers (`txs/{hash}/redeemers`) and the redeemer's
+ * data (`scripts/datum/{redeemer_data_hash}/cbor`, which Blockfrost and Yaci
+ * Store serve for redeemer data too). A purchase spends exactly one UTxO at
+ * the sale script, so it has exactly one spend redeemer for `saleHash`, and
+ * its data is `Constr 0 [amount]` with a positive amount. Throws when the
+ * indexer serves neither (it cannot confirm the step), rather than guess.
+ */
+export async function spentWithBuy(
+  chain: ChainReader,
+  txHash: string,
+  saleHash: string,
+): Promise<boolean> {
+  const read = async <T>(path: string): Promise<T> => {
+    try {
+      return await chain.get(path);
+    } catch (error) {
+      throw new Error(
+        `Cannot tell how transaction ${txHash} spent the sale: the indexer did not serve ${path} ` +
+          `(${error instanceof Error ? error.message : String(error).slice(0, 200)})`,
+      );
+    }
+  };
+  const redeemers = await read<ChainTxRedeemer[]>(`txs/${txHash}/redeemers`);
+  const sale = redeemers.filter((r) => r.purpose === "spend" && r.script_hash === saleHash);
+  if (sale.length !== 1) {
+    if (sale.length === 0) {
+      throw new Error(
+        `The indexer lists no sale redeemer for transaction ${txHash}, which spends a sale UTxO`,
+      );
+    }
+    return false;
+  }
+  const { cbor } = await read<{ cbor: string }>(
+    `scripts/datum/${sale[0]!.redeemer_data_hash}/cbor`,
+  );
+  const data = deserializeDatum<PlutusJson>(cbor);
+  const [amount] = data.fields ?? [];
+  return (
+    constrIndex(data) === 0 &&
+    data.fields?.length === 1 &&
+    amount?.int !== undefined &&
+    BigInt(amount.int) > 0n
+  );
+}
+
 /**
  * Does `utxo` descend from the sale output of the mint transaction, through
- * transactions that each spend exactly one UTxO at the sale's address with
- * the sale's datum (a purchase spends one sale UTxO and leaves one
- * continuation there)? Walks back from `utxo` one transaction at a time
- * (`txs/{hash}/utxos`), at most `maxHops` times.
+ * purchases only? Walks back from `utxo` one transaction at a time
+ * (`txs/{hash}/utxos`), at most `maxHops` times; each transaction must spend
+ * exactly one UTxO at the sale's address, with the sale's datum, and spend it
+ * with `Buy` (`spentWithBuy`). A purchase leaves exactly one continuation at
+ * the sale script, so that is the UTxO the walk came from. A `Close` ends the
+ * sale: whatever its transaction puts back at the sale address, even with the
+ * same datum and the same tokens, is not the sale the launch opened.
  */
 export async function descendsFromMint(
   chain: ChainReader,
@@ -515,6 +779,7 @@ export async function descendsFromMint(
   maxHops = MAX_SALE_HOPS,
 ): Promise<boolean> {
   const datum = plutusKey(deserializeDatum(minted.datumCbor));
+  const saleHash = deserializeAddress(minted.address).scriptHash;
   let ref = utxo.input;
   for (let hop = 0; hop <= maxHops; hop++) {
     if (ref.txHash === minted.mintTxHash) return ref.outputIndex === minted.outputIndex;
@@ -531,6 +796,7 @@ export async function descendsFromMint(
     ) {
       return false;
     }
+    if (!(await spentWithBuy(chain, ref.txHash, saleHash))) return false;
     ref = { txHash: previous!.tx_hash, outputIndex: previous!.output_index };
   }
   return false;

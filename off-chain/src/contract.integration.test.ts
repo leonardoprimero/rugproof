@@ -5,11 +5,14 @@ import {
   type BuiltTx,
   type Data,
   deserializeAddress,
+  mConStr0,
   MeshWallet,
+  mint,
   type NetworkInput,
   output,
   type PartEntry,
   spend,
+  timeAt,
   TxBuilder,
   type UTxO,
   YaciProvider,
@@ -20,9 +23,13 @@ import { describe, expect, it } from "vitest";
 import {
   decodeVestingDatum,
   hasBundledBlueprint,
+  LAUNCH_TTL_MS,
   type LaunchFloors,
   type LaunchInput,
   Launchpad,
+  launchPolicy,
+  launchTokenParts,
+  saleTerms,
   saleValidator,
 } from "./contract.js";
 import { chainReader, resolveNetwork, waitForTx, waitUntil } from "./node.js";
@@ -31,21 +38,28 @@ import {
   buyRedeemer,
   closeParts,
   closeRedeemer,
+  descendsFromMint,
   proceedsLockDatum,
   type SaleDatum,
   saleAddress,
   saleDatumToData,
+  spentWithBuy,
 } from "./sale.js";
-import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
+import { chainTime, findSettingsUtxo, launchSettings, ProtocolSettings } from "./settings.js";
 import { verifyLaunch } from "./verify.js";
 
 // End-to-end integration test against a real local devnet (Yaci DevKit):
 // launch a Settings instance; launch a token at the floors with the rest of
-// its supply on sale; buy from the sale; submit bad purchases and see the node
-// reject them; see a launch below the floor and a launch while paused rejected
-// by the policy, while purchases go on; claim the vested part of the lock and
-// of the sale's proceeds; see the sale closed only after its proceeds have
-// vested; and verify the token from the chain. It is gated so it runs ONLY
+// its supply on sale at exactly the minimum raise; see the builder refuse and
+// the node reject a purchase before the sale opens, a close before its close
+// time, and a launch below the minimum raise; see a launch below the lock
+// floor and a launch while paused rejected by the policy, while purchases go
+// on; buy once the sale opens, with the proceeds vesting from the purchase's
+// upper bound; see the node reject a purchase above the cap and other bad
+// purchases; claim the vested part of the lock and of the sale's proceeds;
+// close the sale after its close time (and see a same-datum UTxO the close
+// puts back not taken for the sale); and verify the token from the chain. It
+// is gated so it runs ONLY
 // when a devnet is available and the on-chain blueprint has been built:
 //
 //   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
@@ -118,20 +132,30 @@ async function brewWallet(provider: YaciProvider) {
   return { wallet, words, address: await wallet.getChangeAddress() };
 }
 
-// Short floors, so the lock and the proceeds vest while the test runs. Real
-// deployments use months, not minutes; the floors are deployment
-// configuration either way.
-const FLOORS: LaunchFloors = { minLockedBps: 2_000, minVestingMs: 120_000 };
+// Short floors, so the lock and the proceeds vest while the test runs, and a
+// sale opening half a minute after the launch. Real deployments use months,
+// not minutes; the floors are deployment configuration either way.
+const FLOORS: LaunchFloors = {
+  minLockedBps: 2_000,
+  minVestingMs: 120_000,
+  /** 8,000 ADA: 800,000 units on sale at `PRICE` raise exactly this. */
+  minRaise: 8_000_000_000,
+  minSaleDelayMs: 30_000,
+  /** 5% of the sale per purchase: 40,000 units of 800,000. */
+  maxBuyBps: 500,
+};
 const LAUNCH_FEE = 5_000_000n;
 /** 1% of every purchase to the treasury. */
 const SALE_FEE_BPS = 100;
 /** Lovelace per unit of the token on sale. */
 const PRICE = 10_000n;
+/** How long the test's purchases stay valid: their proceeds start vesting when this ends. */
+const BUY_TTL = 60_000;
 /**
- * Execution units declared on a sale redeemer when a transaction is built
- * without evaluation, so a transaction the validator rejects still reaches
- * the node. Well above what the sale validator uses, within a transaction's
- * limits.
+ * Execution units declared on a script redeemer when a transaction is built
+ * without evaluation, so a transaction a script rejects still reaches the
+ * node. Well above what the sale and launch scripts use, within a
+ * transaction's limits.
  */
 const BUDGET = { mem: 10_000_000, steps: 4_000_000_000 };
 
@@ -229,8 +253,24 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
   return (await provider.fetchUTxOs(txHash)).filter((u) => u.output.address === address);
 }
 
+/**
+ * The validity bounds of transaction `txHash` as the indexer stores them, in
+ * slots: Yaci Store's `validity_interval_start` / `ttl`, Blockfrost's
+ * `invalid_before` / `invalid_hereafter`.
+ */
+async function validitySlots(
+  provider: YaciProvider,
+  txHash: string,
+): Promise<{ invalidBefore: number; invalidHereafter: number }> {
+  const tx = await provider.get(`txs/${txHash}`);
+  return {
+    invalidBefore: Number(tx.validity_interval_start ?? tx.invalid_before),
+    invalidHereafter: Number(tx.ttl ?? tx.invalid_hereafter),
+  };
+}
+
 (canRun ? describe : describe.skip)("Launchpad on a Yaci devnet", () => {
-  it("launches only at the floors and while not paused; sells, claims and closes", async () => {
+  it("launches only at the floors and while not paused; sells once open and within the cap, claims and closes", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
     const launcher = await brewWallet(provider);
     const buyer = await brewWallet(provider);
@@ -296,7 +336,8 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
     const { coinsPerUtxoSize } = (await new TxBuilder({ network, provider }).chain()).params;
 
     // A launch at the floors: 20% of the supply locked for the minimum
-    // duration, the other 80% on sale.
+    // duration, the other 80% on sale at a price that raises exactly the
+    // minimum, opening after the minimum delay.
     const beneficiary = {
       kind: "key" as const,
       hash: deserializeAddress(launcher.address).pubKeyHash,
@@ -323,8 +364,10 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
     const launchFee = await outputsAt(provider, launch.built.txHash, treasury);
     expect(launchFee.map((u) => u.output.plutusData)).toEqual([`581c${launch.policyId}`]);
 
-    // The sale holds the other 80%, for the lock's beneficiary, with the
-    // proceeds vesting on the lock's schedule and the Settings' fee.
+    // The sale holds the other 80%, for the lock's beneficiary: it opens the
+    // minimum delay after the launch's upper bound (where the lock starts),
+    // caps a purchase at the launchpad's 5%, vests every purchase's proceeds
+    // for the lock's duration, and closes when the lock ends.
     const opened = await launchpad.getSaleUtxo(launch.built.txHash);
     expect(opened, "the launch should open a sale").toBeDefined();
     const saleAddr = opened!.utxo.output.address;
@@ -334,31 +377,172 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
       policyId: launch.policyId,
       assetName: Buffer.from("RUGPROOF").toString("hex"),
       price: PRICE,
+      forSale: 800_000n,
+      maxBuyBps: FLOORS.maxBuyBps,
+      saleStart: lockDatum.startTime + FLOORS.minSaleDelayMs,
       beneficiary,
-      proceedsStart: lockDatum.startTime,
-      proceedsEnd: lockDatum.endTime,
+      proceedsDuration: FLOORS.minVestingMs,
+      closeAfter: lockDatum.endTime,
       feeBps: SALE_FEE_BPS,
       treasury,
     };
     expect(opened!.datum).toEqual(terms);
+    expect(terms.price * terms.forSale).toBe(BigInt(FLOORS.minRaise));
     // The team holds no free token.
     expect(units(await provider.fetchAddressUTxOs(launcher.address), unit)).toBe(0n);
     // The finder finds the sale the mint opened.
     expect((await buyerPad.findSale(launch.policyId))?.utxo.input).toEqual(opened!.utxo.input);
 
-    // Accepted: a purchase of 20,000 units, 200 ADA, fee 2 ADA.
-    const buy1 = await buyerPad.buy(launch.policyId, 20_000n);
+    // Before the opening: the builder refuses, naming the opening time...
+    expect(await chainTime(provider)).toBeLessThan(terms.saleStart);
+    await expect(buyerPad.buy(launch.policyId, 1_000n)).rejects.toThrow(
+      `The sale opens at ${new Date(terms.saleStart).toISOString()}`,
+    );
+    // ...and the node rejects a purchase valid from now, built against an
+    // earlier opening and submitted unevaluated. The sale UTxO stays.
+    const early = buyParts({
+      saleUtxo: opened!.utxo,
+      sale: { ...terms, saleStart: 0 },
+      amount: 1_000n,
+      coinsPerUtxoSize,
+      network,
+      validFrom: await chainTime(provider),
+      validUntil: (await chainTime(provider)) + BUY_TTL,
+    });
+    const earlyBuy = await trySubmitUnchecked(
+      network,
+      provider,
+      buyer.wallet,
+      withBudget(early.parts, opened!.utxo, buyRedeemer(1_000n)),
+    );
+    console.log("buy before the opening:", scriptFailure(earlyBuy));
+    expect(scriptFailure(earlyBuy), "the node should reject a buy before sale_start").toBe(
+      "rejected: Plutus script failed",
+    );
+    expect(await isUnspent(provider, opened!.utxo)).toBe(true);
+
+    // Close: refused by the builder and rejected by the node before
+    // close_after. The sale UTxO stays.
+    await expect(launchpad.close(opened!.utxo)).rejects.toThrow(
+      `only be closed after ${new Date(terms.closeAfter).toISOString()}`,
+    );
+    const earlyClose = withBudget(
+      closeParts({ saleUtxo: opened!.utxo, sale: terms, validFrom: await chainTime(provider) }),
+      opened!.utxo,
+      closeRedeemer(),
+    );
+    const closedEarly = await trySubmitUnchecked(network, provider, launcher.wallet, earlyClose);
+    console.log("early close:", scriptFailure(closedEarly));
+    expect(scriptFailure(closedEarly), "the node should reject an early close").toBe(
+      "rejected: Plutus script failed",
+    );
+    expect(await isUnspent(provider, opened!.utxo)).toBe(true);
+
+    // A launch below min_raise: refused by the builder, and rejected by the
+    // node when built anyway (the accepted launch's parts with the sale at
+    // one lovelace less per unit) and submitted unevaluated.
+    await expect(launchpad.launch({ ...atFloors, price: PRICE - 1n })).rejects.toThrow(
+      /below the launchpad's minimum raise of 8000000000 lovelace/,
+    );
+    const settingsUtxo = (await findSettingsUtxo(provider, settings.ref))!;
+    const [seed] = await provider.fetchAddressUTxOs(launcher.address);
+    const validUntil = (await chainTime(provider)) + LAUNCH_TTL_MS;
+    const dust = launchTokenParts({
+      ...atFloors,
+      settings: settings.ref,
+      floors: FLOORS,
+      seed: seed!,
+      settingsUtxo,
+      launchFee: LAUNCH_FEE,
+      treasury,
+      saleFeeBps: SALE_FEE_BPS,
+      validUntil,
+      networkId: 0,
+    });
+    const dustPolicy = launchPolicy(settings.ref, FLOORS, seed!.input);
+    const assetName = Buffer.from("RUGPROOF").toString("hex");
+    const dustTerms = saleTerms(atFloors, FLOORS, validUntil, { saleFeeBps: SALE_FEE_BPS, treasury })!;
+    const belowRaise = replacePart(
+      replacePart(
+        dust.parts,
+        "sale",
+        output({
+          address: saleAddr,
+          value: [{ unit: dust.policyId + assetName, quantity: "800000" }],
+          datum: {
+            type: "inline",
+            data: saleDatumToData({
+              ...dustTerms,
+              policyId: dust.policyId,
+              assetName,
+              price: PRICE - 1n,
+            }),
+          },
+        }),
+      ),
+      "launch",
+      mint.plutus({
+        script: dustPolicy.script,
+        redeemer: { data: mConStr0([]), exUnits: BUDGET },
+        assets: { [assetName]: atFloors.supply },
+        label: "launch",
+      }),
+    );
+    const dustLaunch = await trySubmitUnchecked(network, provider, launcher.wallet, belowRaise);
+    console.log("launch below min_raise:", scriptFailure(dustLaunch));
+    expect(scriptFailure(dustLaunch), "the node should reject a launch below min_raise").toBe(
+      "rejected: Plutus script failed",
+    );
+    expect(await verifyLaunch(chain, deployment, dust.policyId)).toMatchObject({
+      launched: false,
+      reason: "not-found",
+    });
+
+    // Rejected by the policy: the lock is one token below the floor.
+    await expect(launchpad.launch({ ...atFloors, locked: 199_999n })).rejects.toMatchObject({
+      code: "EVALUATION_FAILED",
+    });
+
+    // Rejected by the policy: the same launch that was accepted, while paused.
+    const proposal = await settings.proposePaused(true);
+    await waitForTx(provider, await signAndSubmit(proposal.built));
+    await waitUntil(provider, proposal.applyAfter);
+    await waitForTx(provider, await signAndSubmit(await settings.apply()));
+    expect((await settings.read()).current.paused).toBe(true);
+    await expect(launchpad.launch(atFloors)).rejects.toMatchObject({
+      code: "EVALUATION_FAILED",
+    });
+
+    // The sale opens. Accepted while paused (a pause stops launches only): a
+    // purchase of 20,000 units, 200 ADA, fee 2 ADA.
+    await waitUntil(provider, terms.saleStart);
+    const buy1 = await buyerPad.buy(launch.policyId, 20_000n, { ttlMs: BUY_TTL });
     expect(buy1.quote).toEqual({ cost: 200_000_000n, proceeds: 200_000_000n, fee: 2_000_000n });
     await waitForTx(provider, await signAndSubmit(buy1.built), buyer.address);
     const buy1Tx = buy1.built.txHash;
     // The buyer received the units.
     expect(units(await provider.fetchAddressUTxOs(buyer.address), unit)).toBe(20_000n);
-    // The price is locked for the team, exactly, on the sale's schedule.
+    // The price is locked for the team, exactly, vesting from the purchase's
+    // upper bound (as the chain recorded it) for the proceeds duration.
     const proceeds1 = await launchpad.getLockUtxo(buy1Tx);
     expect(valueOf(proceeds1!)).toEqual({ lovelace: 200_000_000n });
-    expect(decodeVestingDatum(proceeds1!.output.plutusData!)).toEqual(
-      proceedsLockDatum(terms, 200_000_000n),
+    const proceeds1Datum = decodeVestingDatum(proceeds1!.output.plutusData!);
+    const buy1Slots = await validitySlots(provider, buy1Tx);
+    expect(timeAt(network, buy1Slots.invalidBefore)).toBeGreaterThanOrEqual(terms.saleStart);
+    expect(timeAt(network, buy1Slots.invalidHereafter) - timeAt(network, buy1Slots.invalidBefore)).toBe(
+      BUY_TTL,
     );
+    expect(proceeds1Datum).toEqual({
+      beneficiary,
+      locker: beneficiary,
+      vesting: [{ policyId: "", assetName: "", total: 200_000_000n }],
+      startTime: timeAt(network, buy1Slots.invalidHereafter),
+      endTime: timeAt(network, buy1Slots.invalidHereafter) + terms.proceedsDuration,
+      recoveryTime: timeAt(network, buy1Slots.invalidHereafter) + terms.proceedsDuration + 1,
+    });
+    expect(proceeds1Datum.startTime).toBe(buy1.schedule.startTime);
+    // The proceeds vest from the purchase, not from the launch.
+    expect(proceeds1Datum.startTime).toBeGreaterThan(lockDatum.startTime);
     // The fee reached the treasury, tagged with the policy id.
     const fee1 = await outputsAt(provider, buy1Tx, treasury);
     expect(fee1.map((u) => [valueOf(u), u.output.plutusData])).toEqual([
@@ -370,10 +554,35 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
     expect(units([afterBuy1!.utxo], unit)).toBe(780_000n);
     expect(afterBuy1!.utxo.output.plutusData).toBe(opened!.utxo.output.plutusData);
     expect(units([afterBuy1!.utxo], "lovelace")).toBe(units([opened!.utxo], "lovelace"));
-    // The finder follows the sale through the purchase.
+    // The finder follows the sale through the purchase (its redeemer is a Buy).
     expect((await buyerPad.findSale(launch.policyId))?.utxo.input).toEqual(
       afterBuy1!.utxo.input,
     );
+
+    // Above the cap: refused by the builder, and rejected by the node when
+    // built against a looser cap and submitted unevaluated.
+    await expect(buyerPad.buy(launch.policyId, 40_001n)).rejects.toThrow(/at most 40000 units/);
+    const now = await chainTime(provider);
+    const overCap = buyParts({
+      saleUtxo: afterBuy1!.utxo,
+      sale: { ...afterBuy1!.datum, maxBuyBps: 10_000 },
+      amount: 40_001n,
+      coinsPerUtxoSize,
+      network,
+      validFrom: now,
+      validUntil: now + BUY_TTL,
+    });
+    const overCapBuy = await trySubmitUnchecked(
+      network,
+      provider,
+      buyer.wallet,
+      withBudget(overCap.parts, afterBuy1!.utxo, buyRedeemer(40_001n)),
+    );
+    console.log("buy above the cap:", scriptFailure(overCapBuy));
+    expect(scriptFailure(overCapBuy), "the node should reject a buy above the cap").toBe(
+      "rejected: Plutus script failed",
+    );
+    expect(await isUnspent(provider, afterBuy1!.utxo)).toBe(true);
 
     // Rejected by the node: the same purchase from the continuation, built
     // without local evaluation and submitted with one rule broken. The sale
@@ -383,6 +592,9 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
       sale: afterBuy1!.datum,
       amount: 20_000n,
       coinsPerUtxoSize,
+      network,
+      validFrom: now,
+      validUntil: now + BUY_TTL,
     });
     const budgeted = withBudget(good.parts, afterBuy1!.utxo, buyRedeemer(20_000n));
     const { cost } = good.quote;
@@ -401,7 +613,22 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
             value: [{ unit: "lovelace", quantity: (cost - 1n).toString() }],
             datum: {
               type: "inline",
-              data: vestingDatumToData(proceedsLockDatum(terms, cost - 1n)),
+              data: vestingDatumToData(proceedsLockDatum(terms, cost - 1n, good.schedule.startTime)),
+            },
+          }),
+        ),
+      ],
+      [
+        "proceeds vesting from the launch",
+        replacePart(
+          budgeted,
+          "proceeds",
+          output({
+            address: proceeds1!.output.address,
+            value: [{ unit: "lovelace", quantity: cost.toString() }],
+            datum: {
+              type: "inline",
+              data: vestingDatumToData(proceedsLockDatum(terms, cost, lockDatum.startTime)),
             },
           }),
         ),
@@ -431,29 +658,18 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
       );
     }
 
-    // Rejected by the policy: the lock is one token below the floor.
-    await expect(launchpad.launch({ ...atFloors, locked: 199_999n })).rejects.toMatchObject({
-      code: "EVALUATION_FAILED",
-    });
-
-    // Rejected by the policy: the same launch that was accepted, while paused.
-    const proposal = await settings.proposePaused(true);
-    await waitForTx(provider, await signAndSubmit(proposal.built));
-    await waitUntil(provider, proposal.applyAfter);
-    await waitForTx(provider, await signAndSubmit(await settings.apply()));
-    expect((await settings.read()).current.paused).toBe(true);
-    await expect(launchpad.launch(atFloors)).rejects.toMatchObject({
-      code: "EVALUATION_FAILED",
-    });
-
-    // Accepted while paused (a pause stops launches only), and through the
-    // same unevaluated path the bad purchases took: one unit, 0.01 ADA, so the
-    // proceeds and the fee are raised to their min-UTxO.
+    // Accepted through the same unevaluated path the bad purchases took: one
+    // unit, 0.01 ADA, so the proceeds and the fee are raised to their
+    // min-UTxO.
+    const now2 = await chainTime(provider);
     const small = buyParts({
       saleUtxo: afterBuy1!.utxo,
       sale: afterBuy1!.datum,
       amount: 1n,
       coinsPerUtxoSize,
+      network,
+      validFrom: now2,
+      validUntil: now2 + BUY_TTL,
     });
     expect(small.quote.proceeds).toBeGreaterThan(PRICE);
     expect(small.quote.fee).toBeGreaterThan(100n);
@@ -466,9 +682,10 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
     await waitForTx(provider, buy2Tx, buyer.address);
     const proceeds2 = await launchpad.getLockUtxo(buy2Tx);
     expect(valueOf(proceeds2!)).toEqual({ lovelace: small.quote.proceeds });
-    expect(decodeVestingDatum(proceeds2!.output.plutusData!).vesting).toEqual([
-      { policyId: "", assetName: "", total: small.quote.proceeds },
-    ]);
+    const buy2Slots = await validitySlots(provider, buy2Tx);
+    expect(decodeVestingDatum(proceeds2!.output.plutusData!)).toEqual(
+      proceedsLockDatum(terms, small.quote.proceeds, timeAt(network, buy2Slots.invalidHereafter)),
+    );
     const fee2 = await outputsAt(provider, buy2Tx, treasury);
     expect(fee2.map((u) => [valueOf(u), u.output.plutusData])).toEqual([
       [{ lovelace: small.quote.fee }, `581c${launch.policyId}`],
@@ -488,10 +705,12 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
     expect(left).toBeLessThan(200_000n);
     expect(decodeVestingDatum(remainder!.output.plutusData!)).toEqual(lockDatum);
 
-    // The beneficiary claims the vested part of the first purchase's proceeds;
-    // the rest stays locked under the same datum at the same address.
+    // The beneficiary claims the vested part of the first purchase's proceeds
+    // a minute into their schedule; the rest stays locked under the same
+    // datum at the same address.
     const proceedsLocks = await launchpad.getProceedsLocks({ address: saleAddr, datum: terms });
     expect(proceedsLocks.map((u) => u.input.txHash).sort()).toEqual([buy1Tx, buy2Tx].sort());
+    await waitUntil(provider, proceeds1Datum.startTime + 60_000);
     const claimProceeds = await launchpad.claim(proceeds1!);
     await waitForTx(provider, await signAndSubmit(claimProceeds), launcher.address);
     const proceedsLeft = await launchpad.getLockUtxo(claimProceeds.txHash);
@@ -501,31 +720,37 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
     expect(adaLeft).toBeLessThan(200_000_000n);
     expect(proceedsLeft!.output.plutusData).toBe(proceeds1!.output.plutusData);
 
-    // Close: refused by the builder and rejected by the node before the
-    // proceeds have fully vested; accepted after.
+    // Close, after close_after: accepted. This one also puts back, at the sale
+    // address, a UTxO with the sale's datum and one unsold unit: it is not the
+    // sale, because the transaction spent the sale with Close, not Buy.
     const live = await launchpad.findSale(launch.policyId);
     expect(live?.utxo.input).toEqual(afterBuy2!.utxo.input);
-    await expect(launchpad.close(live!.utxo)).rejects.toThrow(/only be closed after/);
-    const earlyClose = withBudget(
-      closeParts({ saleUtxo: live!.utxo, sale: live!.datum, validFrom: await chainTime(provider) }),
-      live!.utxo,
-      closeRedeemer(),
+    await waitUntil(provider, terms.closeAfter + 1_000);
+    const closeNow = await chainTime(provider);
+    const closeTx = await signAndSubmit(
+      await new TxBuilder({ network, provider }).build(
+        [
+          ...closeParts({ saleUtxo: live!.utxo, sale: live!.datum, validFrom: closeNow }),
+          output({
+            address: saleAddr,
+            value: [{ unit, quantity: "1" }],
+            datum: { type: "inline", data: { type: "CBOR", content: live!.utxo.output.plutusData! } },
+          }),
+        ],
+        { payer: launcher.wallet },
+      ),
     );
-    const early = await trySubmitUnchecked(network, provider, launcher.wallet, earlyClose);
-    console.log("early close:", scriptFailure(early));
-    expect(scriptFailure(early), "the node should reject an early close").toBe(
-      "rejected: Plutus script failed",
-    );
-    expect(await isUnspent(provider, live!.utxo)).toBe(true);
-
-    await waitUntil(provider, terms.proceedsEnd + 1_000);
-    const closed = await launchpad.close(live!.utxo);
-    await waitForTx(provider, await signAndSubmit(closed.built), launcher.address);
+    await waitForTx(provider, closeTx, launcher.address);
     expect(await isUnspent(provider, live!.utxo)).toBe(false);
-    // The unsold units went back to the beneficiary.
-    expect(units(await outputsAt(provider, closed.built.txHash, launcher.address), unit)).toBe(
-      779_999n,
-    );
+    // The other unsold units went back to the beneficiary.
+    expect(units(await outputsAt(provider, closeTx, launcher.address), unit)).toBe(779_998n);
+    const [recreated] = await outputsAt(provider, closeTx, saleAddr);
+    expect(recreated?.output.plutusData).toBe(live!.utxo.output.plutusData);
+    expect(units([recreated!], unit)).toBe(1n);
+    const minted = (await launchpad.getMintedSale(launch.policyId))!;
+    expect(await spentWithBuy(chain, closeTx, saleValidator().hash)).toBe(false);
+    expect(await spentWithBuy(chain, buy1Tx, saleValidator().hash)).toBe(true);
+    expect(await descendsFromMint(chain, recreated!, minted)).toBe(false);
     expect(await launchpad.findSale(launch.policyId)).toBeUndefined();
 
     // The verifier recognises the token from the chain alone, with its lock,
@@ -556,5 +781,5 @@ async function outputsAt(provider: YaciProvider, txHash: string, address: string
       launched: false,
       reason: "not-launch",
     });
-  }, 900_000);
+  }, 1_200_000);
 });

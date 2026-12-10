@@ -9,7 +9,7 @@ import {
   YaciProvider,
 } from "@meshsdk/core";
 
-import { Launchpad, type LaunchpadDeployment } from "./contract.js";
+import { type LaunchFloors, Launchpad, type LaunchpadDeployment } from "./contract.js";
 import type { ChainReader } from "./core.js";
 import { chainTime, ProtocolSettings } from "./settings.js";
 
@@ -167,8 +167,9 @@ export const DEPLOYMENT_FILE = "launchpad.json";
 
 /**
  * The launchpad deployment saved at `path`, or null when there is none.
- * Throws for a record written before the public sale (no `saleHash`): its
- * Settings layout and launch policy are not this build's, so redeploy with
+ * Throws for a record written before the public sale (no `saleHash`) or
+ * before its floors (no `minRaise`, `minSaleDelayMs` or `maxBuyBps`): its
+ * Settings layout or launch policy is not this build's, so redeploy with
  * `settings-init`.
  */
 export function loadDeployment(path = DEPLOYMENT_FILE): LaunchpadDeployment | null {
@@ -177,6 +178,16 @@ export function loadDeployment(path = DEPLOYMENT_FILE): LaunchpadDeployment | nu
   if (typeof deployment.saleHash !== "string") {
     throw new Error(
       `${path} predates the public sale (it has no saleHash). ` +
+        "Deploy a new launchpad with `settings-init`.",
+    );
+  }
+  const floors: Partial<LaunchFloors> = deployment.floors ?? {};
+  const missing = (["minRaise", "minSaleDelayMs", "maxBuyBps"] as const).filter(
+    (key) => typeof floors[key] !== "number",
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `${path} predates the sale floors (it has no ${missing.join(", ")}). ` +
         "Deploy a new launchpad with `settings-init`.",
     );
   }

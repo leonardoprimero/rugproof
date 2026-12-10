@@ -33,7 +33,13 @@ const DEPLOYMENT: LaunchpadDeployment = {
     authKeyHash: "aa".repeat(28),
     applyDelay: 0,
   },
-  floors: { minLockedBps: 2_000, minVestingMs: 600_000 },
+  floors: {
+    minLockedBps: 2_000,
+    minVestingMs: 600_000,
+    minRaise: 1_200_000_000,
+    minSaleDelayMs: 60_000,
+    maxBuyBps: 500,
+  },
   saleHash: bundled ? saleValidator().hash : "",
 };
 const SETTINGS = settingsRefFor(DEPLOYMENT.settings, 0);
@@ -210,8 +216,22 @@ describe.runIf(bundled)("verifyLaunch", () => {
   });
 
   it("gives a negative report for a launch policy of different floors", async () => {
-    const floors = { minLockedBps: 1_000, minVestingMs: 600_000 };
+    const floors = { ...DEPLOYMENT.floors, minLockedBps: 1_000 };
     const { policyId } = launchPolicy(SETTINGS, floors, SEED);
+    const { chain } = fakeChain(policyId, [SEED]);
+
+    expect(await verifyLaunch(chain, DEPLOYMENT, policyId)).toMatchObject({
+      launched: false,
+      reason: "not-launch",
+    });
+  });
+
+  it.each([
+    ["minimum raise", { minRaise: 1 }],
+    ["sale delay", { minSaleDelayMs: 0 }],
+    ["purchase cap", { maxBuyBps: 10_000 }],
+  ])("gives a negative report for a launch policy of another %s", async (_, change) => {
+    const { policyId } = launchPolicy(SETTINGS, { ...DEPLOYMENT.floors, ...change }, SEED);
     const { chain } = fakeChain(policyId, [SEED]);
 
     expect(await verifyLaunch(chain, DEPLOYMENT, policyId)).toMatchObject({
