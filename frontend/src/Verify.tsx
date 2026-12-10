@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { type LaunchReport, verifyLaunch } from "rugproof-off-chain";
 import type { BlockfrostProvider } from "@meshsdk/core";
 
@@ -17,11 +17,22 @@ export function Verify(props: {
   launchpad: Launchpad;
   policyId: string;
   onPolicyId: (policyId: string) => void;
+  /** Check the given policy id as soon as the view opens ("Verify this token" after a launch). */
+  checkOnOpen?: boolean;
 }) {
   const [state, setState] = useState<State>({ status: "idle" });
 
+  useEffect(() => {
+    if (props.checkOnOpen && props.policyId.trim() !== "") void run();
+    // Only on opening the view: later edits of the policy id wait for "Check token".
+  }, []);
+
   async function check(event: FormEvent) {
     event.preventDefault();
+    await run();
+  }
+
+  async function run() {
     setState({ status: "checking" });
     try {
       const report = await verifyLaunch(
@@ -69,7 +80,8 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
   if (!report.launched) {
     return report.reason === "not-found" ? (
       <p className="verdict bad">
-        No token has been created under this policy id on {launchpad.network}.
+        No token has been created under this policy id on {launchpad.network}. If it was launched
+        in the last few minutes, wait a minute for the chain and check again.
       </p>
     ) : (
       <p className="verdict bad">

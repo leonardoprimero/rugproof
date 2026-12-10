@@ -12,6 +12,8 @@ type View = keyof typeof VIEWS;
 export function App({ config }: { config: Config }) {
   const [view, setView] = useState<View>("verify");
   const [policyId, setPolicyId] = useState("");
+  // Set when another view hands a policy id to Verify, so Verify checks it on arrival.
+  const [checkOnOpen, setCheckOnOpen] = useState(false);
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const { provider, launchpad } = config;
 
@@ -26,7 +28,10 @@ export function App({ config }: { config: Config }) {
               key={v}
               type="button"
               aria-current={view === v ? "page" : undefined}
-              onClick={() => setView(v)}
+              onClick={() => {
+                setCheckOnOpen(false);
+                setView(v);
+              }}
             >
               {VIEWS[v]}
             </button>
@@ -56,6 +61,7 @@ export function App({ config }: { config: Config }) {
                 launchpad={launchpad}
                 policyId={policyId}
                 onPolicyId={setPolicyId}
+                checkOnOpen={checkOnOpen}
               />
             )}
             {view === "launch" && (
@@ -66,6 +72,7 @@ export function App({ config }: { config: Config }) {
                 onWallet={setWallet}
                 onVerify={(id) => {
                   setPolicyId(id);
+                  setCheckOnOpen(true);
                   setView("verify");
                 }}
               />

@@ -113,6 +113,8 @@ export function Launch(props: {
     <section aria-labelledby="launch-title">
       <h2 id="launch-title">Launch a token</h2>
       <Floors launchpad={launchpad} />
+      {/* Hold the fee line's place while the settings load, so the buttons below don't move. */}
+      {settings === null && <p>Launch fee: reading the launchpad's settings…</p>}
       {typeof settings === "string" && <p className="verdict bad">{settings}</p>}
       {settings !== null && typeof settings !== "string" && (
         <p>

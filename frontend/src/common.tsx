@@ -35,10 +35,16 @@ export function WalletPicker(props: {
   const wallets = installedWallets();
   if (wallets.length === 0) {
     return (
-      <p className="verdict warn">
-        No Cardano wallet found in this browser. Install one that supports {props.launchpad.network}
-        , such as Eternl or Lace, then reload this page.
-      </p>
+      <div className="verdict warn">
+        <p>
+          No Cardano wallet found in this browser. Install one that supports{" "}
+          {props.launchpad.network}, such as Eternl or Lace. A wallet installed while this page was
+          open only shows up after a reload.
+        </p>
+        <button type="button" onClick={() => window.location.reload()}>
+          Reload page
+        </button>
+      </div>
     );
   }
   return (
