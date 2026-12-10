@@ -2,7 +2,7 @@ use aiken/collection/dict
 use aiken/collection/list
 use aiken/crypto.{ScriptHash}
 use aiken/interval.{Finite}
-use cardano/address.{Address, Script, VerificationKey}
+use cardano/address.{Address, Credential, Script, VerificationKey}
 use cardano/assets.{AssetName, PolicyId}
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, placeholder,
@@ -14,41 +14,44 @@ use helpers.{
   test_settings_token_name, test_token_name,
 }
 use launch_settings.{LaunchParams, LaunchSettings}
+use sale_types.{SaleDatum, bps_denominator}
 
 // The rugproof launch policy: a token can only come into existence if, in the
 // very transaction that mints it, the team's share is locked in the
-// contracts-library linear vesting contract.
+// contracts-library linear vesting contract, and every other unit is put up
+// for public sale. The team never holds a free token.
 //
 // The policy is one-shot (bound to a UTxO that can be spent only once), so the
 // whole supply is minted in a single transaction and can never grow. Whoever
 // holds a token of this policy therefore knows, without trusting anyone, that
 // at least `min_locked_bps` of the supply was locked for at least
-// `min_vesting_ms` when the token was created.
-
-/// Basis points denominator: 10_000 bps = 100%.
-const bps_denominator = 10_000
+// `min_vesting_ms` when the token was created, and that the rest went to a
+// `sale` UTxO whose proceeds vest for the team for at least as long.
 
 /// `settings_policy` / `settings_token_name` identify the launchpad's Settings
-/// instance (pause flag, fee and treasury). `vesting_hash` is the script hash
-/// of the contracts-library linear vesting validator. `min_locked_bps` and
-/// `min_vesting_ms` are the anti-rug floors; being parameters, they are part of
-/// the policy id and nobody can change them afterwards. `utxo_ref` makes the
-/// policy one-shot.
+/// instance (pause flag, fees and treasury). `vesting_hash` is the script hash
+/// of the contracts-library linear vesting validator, and `sale_hash` the
+/// script hash of the `sale` validator applied to that same `vesting_hash`.
+/// `min_locked_bps` and `min_vesting_ms` are the anti-rug floors; being
+/// parameters, they are part of the policy id and nobody can change them
+/// afterwards. `utxo_ref` makes the policy one-shot.
 validator launch(
   settings_policy: PolicyId,
   settings_token_name: AssetName,
   vesting_hash: ScriptHash,
+  sale_hash: ScriptHash,
   min_locked_bps: Int,
   min_vesting_ms: Int,
   utxo_ref: OutputReference,
 ) {
   mint(_redeemer: Data, policy_id: PolicyId, tx: Transaction) {
     let Transaction { inputs, outputs, mint, validity_range, .. } = tx
-    let LaunchParams { pause_protocol, launch_fee, treasury } = launch_settings.read(
+    let settings = launch_settings.read(
       tx,
       settings_policy,
       settings_token_name,
     )
+    let LaunchParams { pause_protocol, launch_fee, treasury, .. } = settings
     // One asset name only: the launched token.
     expect [Pair(token_name, supply)] = mint
       |> assets.tokens(policy_id)
@@ -57,25 +60,40 @@ validator launch(
     // upper bound of its validity range, so that bound is the latest "now".
     expect Finite(valid_until) = validity_range.upper_bound.bound_type
     let fee_tag: Data = policy_id
+    let ctx = LaunchContext {
+      vesting_hash,
+      sale_hash,
+      policy_id,
+      token_name,
+      supply,
+      min_locked_bps,
+      min_vesting_ms,
+      valid_until,
+      settings,
+    }
+    // Every output that receives any token of this policy. No token of a
+    // one-shot policy can exist before its mint, so these outputs hold the
+    // whole supply between them.
+    let holders = list.filter(
+      outputs,
+      fn(output) { !dict.is_empty(assets.tokens(output.value, policy_id)) },
+    )
     and {
       !pause_protocol,
       list.any(inputs, fn(input) { input.output_reference == utxo_ref }),
       supply > 0,
-      list.any(
-        outputs,
-        fn(output) {
-          is_team_lock(
-            output,
-            vesting_hash,
-            policy_id,
-            token_name,
-            supply,
-            min_locked_bps,
-            min_vesting_ms,
-            valid_until,
-          )
-        },
-      ),
+      // The supply goes to the team lock and, unless the lock takes all of
+      // it, to one sale. Nowhere else.
+      when holders is {
+        [lock] ->
+          when team_lock(lock, ctx) is {
+            Some(TeamLock { locked, .. }) -> locked == supply
+            None -> False
+          }
+        [first, second] ->
+          lock_and_sale(first, second, ctx) || lock_and_sale(second, first, ctx)
+        _ -> False
+      },
       // The fee output carries the policy id as its datum, so two launches in
       // one transaction cannot both count the same payment.
       list.any(
@@ -96,53 +114,163 @@ validator launch(
   }
 }
 
-/// Does `output` lock enough of the launched token in the vesting contract,
-/// for long enough, starting no earlier than the launch itself?
-fn is_team_lock(
-  output: Output,
+/// What the rules need to know about the launch being checked.
+type LaunchContext {
   vesting_hash: ScriptHash,
+  sale_hash: ScriptHash,
   policy_id: PolicyId,
   token_name: AssetName,
   supply: Int,
   min_locked_bps: Int,
   min_vesting_ms: Int,
   valid_until: Int,
-) -> Bool {
+  settings: LaunchParams,
+}
+
+/// An accepted team lock: how much it locks, for whom, and when it has fully
+/// vested.
+type TeamLock {
+  locked: Int,
+  beneficiary: Credential,
+  end_time: Int,
+}
+
+/// Is `lock` a team lock, and `sale` the sale of exactly the rest of the
+/// supply, for the lock's beneficiary, with proceeds vesting no sooner than the
+/// lock? (`sale` holds some of the token, so the rest is positive.)
+fn lock_and_sale(lock: Output, sale: Output, ctx: LaunchContext) -> Bool {
+  when team_lock(lock, ctx) is {
+    Some(lock) -> is_sale(sale, ctx.supply - lock.locked, lock, ctx)
+    None -> False
+  }
+}
+
+/// If `output` locks enough of the launched token in the vesting contract, for
+/// long enough, starting no earlier than the launch itself, the lock.
+fn team_lock(output: Output, ctx: LaunchContext) -> Option<TeamLock> {
+  let  
+      LaunchContext {
+        vesting_hash,
+        policy_id,
+        token_name,
+        supply,
+        min_locked_bps,
+        min_vesting_ms,
+        valid_until,
+        ..
+      }
+    = ctx
+  let held = assets.quantity_of(output.value, policy_id, token_name)
   if output.address.payment_credential == Script(vesting_hash) {
     when output.datum is {
       InlineDatum(data) ->
         if data
-        is VestingDatum { vesting, start_time, end_time, recovery_time, .. }: VestingDatum {
+        is VestingDatum {
+          beneficiary,
+          vesting,
+          start_time,
+          end_time,
+          recovery_time,
+          ..
+        }: VestingDatum {
           when vesting is {
             // The schedule covers the launched token and nothing else, and the
             // output holds exactly what the schedule releases: less would block
             // claims, more would not be protected by the schedule.
-            [VestedAsset { policy, name, total: locked }] -> and {
+            [VestedAsset { policy, name, total: locked }] ->
+              if and {
                 policy == policy_id,
                 name == token_name,
-                assets.quantity_of(output.value, policy_id, token_name) == locked,
+                held == locked,
                 locked * bps_denominator >= supply * min_locked_bps,
                 // Vesting cannot have started before the launch...
                 start_time >= valid_until,
                 // ...and lasts at least the minimum duration.
                 end_time - start_time >= min_vesting_ms,
                 // Whatever floors the policy was deployed with, the lock is
-                // well-formed for the vesting contract: something is locked and the
-                // schedule has a length, so it can be claimed, and the locker can
-                // only recover what is left after it ends.
+                // well-formed for the vesting contract: something is locked and
+                // the schedule has a length, so it can be claimed, and the
+                // locker can only recover what is left after it ends.
                 locked > 0,
                 end_time > start_time,
                 recovery_time > end_time,
+              } {
+                Some(TeamLock { locked, beneficiary, end_time })
+              } else {
+                None
               }
-            _ -> False
+            _ -> None
+          }
+        } else {
+          None
+        }
+      _ -> None
+    }
+  } else {
+    None
+  }
+}
+
+/// Is `output` the sale of exactly `rest` units of the launched token, at a
+/// positive price, with proceeds vesting for the team `lock`'s beneficiary at
+/// least as long as the floor requires and until the lock has fully vested,
+/// and the fee and treasury the Settings state now?
+fn is_sale(
+  output: Output,
+  rest: Int,
+  lock: TeamLock,
+  ctx: LaunchContext,
+) -> Bool {
+  let  
+      LaunchContext {
+        sale_hash,
+        policy_id,
+        token_name,
+        min_vesting_ms,
+        valid_until,
+        settings,
+        ..
+      }
+    = ctx
+  and {
+    output.address.payment_credential == Script(sale_hash),
+    // The sale holds the rest of the supply and nothing else but ada: the
+    // `sale` validator carries every other token along unchanged, so anything
+    // else here would only be stuck until the sale is closed.
+    assets.without_lovelace(output.value) == assets.from_asset(
+      policy_id,
+      token_name,
+      rest,
+    ),
+    output.reference_script == None,
+    when output.datum is {
+      InlineDatum(data) ->
+        if data is sale: SaleDatum {
+          and {
+            sale.policy_id == policy_id,
+            sale.asset_name == token_name,
+            sale.price > 0,
+            sale.beneficiary == lock.beneficiary,
+            // The proceeds cannot start vesting before the launch, and vest at
+            // least as long as the team's own lock must.
+            sale.proceeds_start >= valid_until,
+            sale.proceeds_end - sale.proceeds_start >= min_vesting_ms,
+            sale.proceeds_end > sale.proceeds_start,
+            // The sale can only be closed, freeing its unsold tokens, once the
+            // team's own tokens have fully vested.
+            sale.proceeds_end >= lock.end_time,
+            // The launchpad's terms at the time of the launch, fixed for the
+            // life of the sale.
+            sale.fee_bps == settings.sale_fee_bps,
+            sale.treasury == settings.treasury,
+            sale.fee_bps >= 0,
+            sale.fee_bps <= bps_denominator,
           }
         } else {
           False
         }
       _ -> False
-    }
-  } else {
-    False
+    },
   }
 }
 
@@ -158,6 +286,12 @@ const test_treasury_key =
 const test_team_key =
   #"44444444444444444444444444444444444444444444444444444444"
 
+const test_sale_hash =
+  #"66666666666666666666666666666666666666666666666666666666"
+
+const test_other_key =
+  #"55555555555555555555555555555555555555555555555555555555"
+
 const test_supply = 1_000_000
 
 /// 20% of the supply.
@@ -168,6 +302,12 @@ const test_min_vesting_ms = 15_552_000_000
 
 const test_launch_fee = 5_000_000
 
+/// 1%.
+const test_sale_fee_bps = 100
+
+/// Lovelace per unit of the token on sale.
+const test_price = 1_500
+
 /// Upper bound of the launch transaction's validity range.
 const test_valid_until = 1_700_000_000_000
 
@@ -175,12 +315,17 @@ fn treasury() -> Address {
   address.from_verification_key(test_treasury_key)
 }
 
-fn settings_input(pause_protocol: Bool) -> Input {
+fn team() -> Credential {
+  VerificationKey(test_team_key)
+}
+
+fn settings_with(pause_protocol: Bool, sale_fee_bps: Int) -> Input {
   let current: Data = LaunchSettings {
     params: LaunchParams {
       pause_protocol,
       launch_fee: test_launch_fee,
       treasury: treasury(),
+      sale_fee_bps,
     },
   }
   Input {
@@ -195,6 +340,10 @@ fn settings_input(pause_protocol: Bool) -> Input {
       reference_script: None,
     },
   }
+}
+
+fn settings_input(pause_protocol: Bool) -> Input {
+  settings_with(pause_protocol, test_sale_fee_bps)
 }
 
 /// An output at `script` holding `held` of the launched token under a vesting
@@ -212,8 +361,8 @@ fn lock_output(
       |> assets.add(test_policy_id, test_token_name, held),
     datum: InlineDatum(
       VestingDatum {
-        beneficiary: VerificationKey(test_team_key),
-        locker: VerificationKey(test_team_key),
+        beneficiary: team(),
+        locker: team(),
         vesting: bundle,
         start_time: start,
         end_time: end,
@@ -240,6 +389,47 @@ fn minimal_lock() -> Output {
   )
 }
 
+/// The sale datum the policy expects for the test launch: proceeds vest for
+/// exactly the minimum duration from the upper bound of the validity range.
+fn sale_datum() -> SaleDatum {
+  SaleDatum {
+    policy_id: test_policy_id,
+    asset_name: test_token_name,
+    price: test_price,
+    beneficiary: team(),
+    proceeds_start: test_valid_until,
+    proceeds_end: test_valid_until + test_min_vesting_ms,
+    fee_bps: test_sale_fee_bps,
+    treasury: treasury(),
+  }
+}
+
+/// An output at the sale script holding `held` of the token under `datum`.
+fn sale_output_with(datum: SaleDatum, held: Int) -> Output {
+  Output {
+    address: address.from_script(test_sale_hash),
+    value: assets.from_lovelace(2_000_000)
+      |> assets.add(test_policy_id, test_token_name, held),
+    datum: InlineDatum(datum),
+    reference_script: None,
+  }
+}
+
+/// The sale of what a lock holding `locked` leaves of the supply.
+fn sale_after(locked: Int) -> Output {
+  sale_output_with(sale_datum(), test_supply - locked)
+}
+
+/// The sale of what `minimal_lock` leaves: 800_000 units.
+fn sale() -> Output {
+  sale_after(200_000)
+}
+
+/// A launch whose sale datum is `datum`, otherwise correct.
+fn launch_with_sale(datum: SaleDatum) -> Transaction {
+  launch_tx([minimal_lock(), sale_output_with(datum, 800_000), fee_output()])
+}
+
 fn fee_output() -> Output {
   let tag: Data = test_policy_id
   Output {
@@ -263,6 +453,11 @@ fn launch_tx(outputs: List<Output>) -> Transaction {
   }
 }
 
+/// The correct launch at the floors: lock, sale of the rest, fee.
+fn good_launch() -> Transaction {
+  launch_tx([minimal_lock(), sale(), fee_output()])
+}
+
 fn run(tx: Transaction) -> Bool {
   run_with_floors(tx, test_min_locked_bps, test_min_vesting_ms)
 }
@@ -277,6 +472,7 @@ fn run_with_floors(
     test_settings_policy,
     test_settings_token_name,
     test_vesting_hash,
+    test_sale_hash,
     min_locked_bps,
     min_vesting_ms,
     mock_output_reference(0),
@@ -287,16 +483,16 @@ fn run_with_floors(
 }
 
 test success_launch_at_the_floors() {
-  run(launch_tx([minimal_lock(), fee_output()]))
+  run(good_launch())
 }
 
 test fail_launch_without_param_utxo() fail {
-  let tx = launch_tx([minimal_lock(), fee_output()])
+  let tx = good_launch()
   run(Transaction { ..tx, inputs: [mock_input(mock_output_reference(1))] })
 }
 
 test fail_launch_with_two_asset_names() fail {
-  let tx = launch_tx([minimal_lock(), fee_output()])
+  let tx = good_launch()
   run(
     Transaction {
       ..tx,
@@ -306,7 +502,7 @@ test fail_launch_with_two_asset_names() fail {
 }
 
 test fail_burn() fail {
-  let tx = launch_tx([minimal_lock(), fee_output()])
+  let tx = good_launch()
   run(
     Transaction {
       ..tx,
@@ -316,7 +512,7 @@ test fail_burn() fail {
 }
 
 test fail_launch_without_lock() fail {
-  run(launch_tx([fee_output()]))
+  run(launch_tx([sale_after(0), fee_output()]))
 }
 
 test fail_launch_with_lock_below_minimum_share() fail {
@@ -327,7 +523,7 @@ test fail_launch_with_lock_below_minimum_share() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale_after(199_999), fee_output()]))
 }
 
 test fail_launch_with_lock_holding_less_than_scheduled() fail {
@@ -338,7 +534,9 @@ test fail_launch_with_lock_holding_less_than_scheduled() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  // The sale holds the rest of the scheduled quantity, which isolates this
+  // rule (the ledger would also reject the unbalanced mint).
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_lock_holding_more_than_scheduled() fail {
@@ -349,7 +547,9 @@ test fail_launch_with_lock_holding_more_than_scheduled() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  // The sale holds the rest of the scheduled quantity, which isolates this
+  // rule (the ledger would also reject the unbalanced mint).
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_vesting_too_short() fail {
@@ -360,7 +560,7 @@ test fail_launch_with_vesting_too_short() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms - 1,
   )
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_backdated_vesting() fail {
@@ -371,11 +571,11 @@ test fail_launch_with_backdated_vesting() fail {
     test_valid_until - 1,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_without_validity_upper_bound() fail {
-  let tx = launch_tx([minimal_lock(), fee_output()])
+  let tx = good_launch()
   run(Transaction { ..tx, validity_range: interval.after(test_valid_until) })
 }
 
@@ -387,7 +587,7 @@ test fail_launch_with_lock_at_another_script() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_another_asset_scheduled() fail {
@@ -404,26 +604,26 @@ test fail_launch_with_another_asset_scheduled() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_lock_without_datum() fail {
   let lock = Output { ..minimal_lock(), datum: NoDatum }
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_when_paused() fail {
-  let tx = launch_tx([minimal_lock(), fee_output()])
+  let tx = good_launch()
   run(Transaction { ..tx, reference_inputs: [settings_input(True)] })
 }
 
 test fail_launch_without_settings_reference() fail {
-  let tx = launch_tx([minimal_lock(), fee_output()])
+  let tx = good_launch()
   run(Transaction { ..tx, reference_inputs: [] })
 }
 
 test fail_launch_without_fee() fail {
-  run(launch_tx([minimal_lock()]))
+  run(launch_tx([minimal_lock(), sale()]))
 }
 
 test fail_launch_with_fee_too_low() fail {
@@ -431,12 +631,12 @@ test fail_launch_with_fee_too_low() fail {
     ..fee_output(),
     value: assets.from_lovelace(test_launch_fee - 1),
   }
-  run(launch_tx([minimal_lock(), fee]))
+  run(launch_tx([minimal_lock(), sale(), fee]))
 }
 
 test fail_launch_with_untagged_fee() fail {
   let fee = Output { ..fee_output(), datum: NoDatum }
-  run(launch_tx([minimal_lock(), fee]))
+  run(launch_tx([minimal_lock(), sale(), fee]))
 }
 
 test fail_launch_with_fee_to_another_address() fail {
@@ -444,7 +644,7 @@ test fail_launch_with_fee_to_another_address() fail {
     ..fee_output(),
     address: address.from_verification_key(test_team_key),
   }
-  run(launch_tx([minimal_lock(), fee]))
+  run(launch_tx([minimal_lock(), sale(), fee]))
 }
 
 // The lock must be claimable whatever floors the policy was deployed with.
@@ -457,7 +657,11 @@ test fail_launch_with_empty_lock_even_without_share_floor() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run_with_floors(launch_tx([lock, fee_output()]), 0, test_min_vesting_ms)
+  run_with_floors(
+    launch_tx([lock, sale_after(0), fee_output()]),
+    0,
+    test_min_vesting_ms,
+  )
 }
 
 test fail_launch_with_zero_length_vesting_even_without_duration_floor() fail {
@@ -468,7 +672,11 @@ test fail_launch_with_zero_length_vesting_even_without_duration_floor() fail {
     test_valid_until,
     test_valid_until,
   )
-  run_with_floors(launch_tx([lock, fee_output()]), test_min_locked_bps, 0)
+  run_with_floors(
+    launch_tx([lock, sale(), fee_output()]),
+    test_min_locked_bps,
+    0,
+  )
 }
 
 test fail_launch_with_recovery_not_after_vesting_ends() fail {
@@ -477,8 +685,8 @@ test fail_launch_with_recovery_not_after_vesting_ends() fail {
     ..minimal_lock(),
     datum: InlineDatum(
       VestingDatum {
-        beneficiary: VerificationKey(test_team_key),
-        locker: VerificationKey(test_team_key),
+        beneficiary: team(),
+        locker: team(),
         vesting: bundle(200_000),
         start_time: test_valid_until,
         end_time: end,
@@ -486,7 +694,7 @@ test fail_launch_with_recovery_not_after_vesting_ends() fail {
       },
     ),
   }
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_another_policy_scheduled() fail {
@@ -503,7 +711,7 @@ test fail_launch_with_another_policy_scheduled() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_two_assets_scheduled() fail {
@@ -514,13 +722,13 @@ test fail_launch_with_two_assets_scheduled() fail {
     test_valid_until,
     test_valid_until + test_min_vesting_ms,
   )
-  run(launch_tx([lock, fee_output()]))
+  run(launch_tx([lock, sale(), fee_output()]))
 }
 
 test fail_launch_with_fee_tagged_for_another_launch() fail {
   let tag: Data = test_settings_policy
   let fee = Output { ..fee_output(), datum: InlineDatum(tag) }
-  run(launch_tx([minimal_lock(), fee]))
+  run(launch_tx([minimal_lock(), sale(), fee]))
 }
 
 test success_launch_with_the_smallest_lock_at_zero_floors() {
@@ -531,5 +739,270 @@ test success_launch_with_the_smallest_lock_at_zero_floors() {
     test_valid_until,
     test_valid_until + 1,
   )
-  run_with_floors(launch_tx([lock, fee_output()]), 0, 0)
+  let sale = sale_output_with(
+    SaleDatum { ..sale_datum(), proceeds_end: test_valid_until + 1 },
+    test_supply - 1,
+  )
+  run_with_floors(launch_tx([lock, sale, fee_output()]), 0, 0)
+}
+
+// ---- The rest of the supply: all of it at one sale, nowhere else
+
+test success_launch_locking_the_whole_supply_without_sale() {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(test_supply),
+    test_supply,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run(launch_tx([lock, fee_output()]))
+}
+
+test success_launch_with_the_sale_before_the_lock() {
+  run(launch_tx([fee_output(), sale(), minimal_lock()]))
+}
+
+test success_launch_with_a_staked_sale() {
+  let staked = Output {
+    ..sale(),
+    address: address.from_script(test_sale_hash)
+      |> address.with_delegation_key(test_other_key),
+  }
+  run(launch_tx([minimal_lock(), staked, fee_output()]))
+}
+
+test fail_launch_with_the_rest_kept_by_the_team() fail {
+  let free = Output {
+    ..sale(),
+    address: address.from_verification_key(test_team_key),
+    datum: NoDatum,
+  }
+  run(launch_tx([minimal_lock(), free, fee_output()]))
+}
+
+test fail_launch_with_the_rest_not_sent_anywhere() fail {
+  run(launch_tx([minimal_lock(), fee_output()]))
+}
+
+test fail_launch_with_part_of_the_rest_kept_by_the_team() fail {
+  let sale = sale_output_with(sale_datum(), 799_999)
+  let free = Output {
+    address: address.from_verification_key(test_team_key),
+    value: assets.from_lovelace(2_000_000)
+      |> assets.add(test_policy_id, test_token_name, 1),
+    datum: NoDatum,
+    reference_script: None,
+  }
+  run(launch_tx([minimal_lock(), sale, free, fee_output()]))
+}
+
+test fail_launch_with_the_rest_split_between_two_sales() fail {
+  let first = sale_output_with(sale_datum(), 400_000)
+  let second = sale_output_with(sale_datum(), 400_000)
+  run(launch_tx([minimal_lock(), first, second, fee_output()]))
+}
+
+test fail_launch_with_the_rest_in_a_second_lock() fail {
+  let second = lock_output(
+    test_vesting_hash,
+    bundle(800_000),
+    800_000,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run(launch_tx([minimal_lock(), second, fee_output()]))
+}
+
+test fail_launch_with_sale_holding_less_than_the_rest() fail {
+  run(launch_tx([minimal_lock(), sale_after(200_001), fee_output()]))
+}
+
+test fail_launch_with_sale_at_another_script() fail {
+  let elsewhere = Output {
+    ..sale(),
+    address: address.from_script(
+      #"55555555555555555555555555555555555555555555555555555555",
+    ),
+  }
+  run(launch_tx([minimal_lock(), elsewhere, fee_output()]))
+}
+
+test fail_launch_with_sale_without_datum() fail {
+  run(
+    launch_tx(
+      [minimal_lock(), Output { ..sale(), datum: NoDatum }, fee_output()],
+    ),
+  )
+}
+
+test fail_launch_with_a_foreign_token_in_the_sale() fail {
+  let junk = Output {
+    ..sale(),
+    value: sale().value |> assets.add(test_settings_policy, "junk", 1),
+  }
+  run(launch_tx([minimal_lock(), junk, fee_output()]))
+}
+
+test fail_launch_with_reference_script_on_the_sale() fail {
+  run(
+    launch_tx(
+      [
+        minimal_lock(),
+        Output { ..sale(), reference_script: Some(test_sale_hash) },
+        fee_output(),
+      ],
+    ),
+  )
+}
+
+// ---- The sale datum
+
+test fail_launch_with_sale_of_another_policy() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), policy_id: test_settings_policy },
+    ),
+  )
+}
+
+test fail_launch_with_sale_of_another_asset_name() fail {
+  run(
+    launch_with_sale(SaleDatum { ..sale_datum(), asset_name: "second token" }),
+  )
+}
+
+test fail_launch_with_zero_price() fail {
+  run(launch_with_sale(SaleDatum { ..sale_datum(), price: 0 }))
+}
+
+test fail_launch_with_negative_price() fail {
+  run(launch_with_sale(SaleDatum { ..sale_datum(), price: -1 }))
+}
+
+test fail_launch_with_proceeds_to_another_beneficiary() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), beneficiary: VerificationKey(test_other_key) },
+    ),
+  )
+}
+
+test fail_launch_with_backdated_proceeds() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), proceeds_start: test_valid_until - 1 },
+    ),
+  )
+}
+
+test fail_launch_with_proceeds_vesting_too_short() fail {
+  run(
+    launch_with_sale(
+      // One millisecond short of the floor, ending with the team lock.
+      SaleDatum {
+        ..sale_datum(),
+        proceeds_start: test_valid_until + 1,
+        proceeds_end: test_valid_until + test_min_vesting_ms,
+      },
+    ),
+  )
+}
+
+test fail_launch_with_zero_length_proceeds_even_without_duration_floor() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(200_000),
+    200_000,
+    test_valid_until,
+    test_valid_until + 1,
+  )
+  let sale = sale_output_with(
+    // Ends after the team lock, but has no length.
+    SaleDatum {
+      ..sale_datum(),
+      proceeds_start: test_valid_until + 10,
+      proceeds_end: test_valid_until + 10,
+    },
+    800_000,
+  )
+  run_with_floors(launch_tx([lock, sale, fee_output()]), test_min_locked_bps, 0)
+}
+
+// ---- Unsold tokens cannot be freed before the team's own tokens vest
+
+/// A team lock 10 ms longer than the floor.
+fn long_lock() -> Output {
+  lock_output(
+    test_vesting_hash,
+    bundle(200_000),
+    200_000,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms + 10,
+  )
+}
+
+fn launch_with_long_lock(proceeds_end: Int) -> Transaction {
+  let sale = sale_output_with(
+    SaleDatum { ..sale_datum(), proceeds_end },
+    800_000,
+  )
+  launch_tx([long_lock(), sale, fee_output()])
+}
+
+/// Long enough for the floor, but the sale could be closed, and its unsold
+/// tokens taken, 1 ms before the team lock has fully vested.
+test fail_launch_with_proceeds_ending_before_the_team_lock() fail {
+  run(launch_with_long_lock(test_valid_until + test_min_vesting_ms + 9))
+}
+
+test success_launch_with_proceeds_ending_with_the_team_lock() {
+  run(launch_with_long_lock(test_valid_until + test_min_vesting_ms + 10))
+}
+
+test success_launch_with_proceeds_ending_after_the_team_lock() {
+  run(launch_with_long_lock(test_valid_until + test_min_vesting_ms + 11))
+}
+
+test fail_launch_with_sale_fee_below_settings() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), fee_bps: test_sale_fee_bps - 1 },
+    ),
+  )
+}
+
+test fail_launch_with_sale_fee_above_settings() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), fee_bps: test_sale_fee_bps + 1 },
+    ),
+  )
+}
+
+test fail_launch_with_sale_fee_to_another_treasury() fail {
+  run(
+    launch_with_sale(
+      SaleDatum {
+        ..sale_datum(),
+        treasury: address.from_verification_key(test_other_key),
+      },
+    ),
+  )
+}
+
+test success_launch_with_a_free_sale_when_settings_say_so() {
+  let tx = launch_with_sale(SaleDatum { ..sale_datum(), fee_bps: 0 })
+  run(Transaction { ..tx, reference_inputs: [settings_with(False, 0)] })
+}
+
+/// A misconfigured Settings instance cannot impose a fee above 100%.
+test fail_launch_with_sale_fee_above_100_percent() fail {
+  let tx = launch_with_sale(SaleDatum { ..sale_datum(), fee_bps: 10_001 })
+  run(Transaction { ..tx, reference_inputs: [settings_with(False, 10_001)] })
+}
+
+test fail_launch_with_negative_sale_fee() fail {
+  let tx = launch_with_sale(SaleDatum { ..sale_datum(), fee_bps: -1 })
+  run(Transaction { ..tx, reference_inputs: [settings_with(False, -1)] })
 }
