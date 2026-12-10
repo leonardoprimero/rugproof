@@ -15,9 +15,14 @@ reaches the team directly: each purchase locks it in the same
 [contracts-library](https://github.com/input-output-hk/contracts-library)
 linear vesting contract, for the team, vesting over the full proceeds duration
 **counted from that purchase**. The team cannot dump its locked tokens or take
-the raise at once, however late in the sale a purchase happens. It can still
-buy through other wallets, at the public price, at the ramp's pace, with the
-money locked for itself (see below).
+the raise at once, however late in the sale a purchase happens. Units nobody
+buys return to the team only after the sale's `close_after`, which is no
+earlier than the end of the team's own lock; the launcher may make the ramp
+end after `close_after`, and the units not yet released then return at close.
+The team can still buy through other wallets, at the public price, at the
+ramp's pace, with the money locked for itself (see below). All of this is only
+as strong as the launchpad's immutable floors (see [`launch.md`](launch.md),
+"Deployment floors").
 
 The sale has no admin path. Its terms (token, price, units for sale, purchase
 cap, release ramp, opening time, beneficiary, proceeds duration, close time,
@@ -35,12 +40,15 @@ The guarantee is narrower than "the team gets no tokens":
   purchase, and every purchase:
   - happens no sooner than `sale_start`, which the launch puts at least
     `min_sale_delay_ms` after the launch transaction, so the sale is on-chain
-    and visible before anyone, the team included, can buy;
+    and visible before anyone, the team included, can buy, for as long as the
+    deployment's `min_sale_delay_ms`;
   - takes at most `max_buy_bps` of the units put up for sale;
   - leaves at most the elapsed share of the release ramp sold in total:
     `sold * sale_ramp_ms <= for_sale * (now_from - sale_start)`, so however
     many purchases are chained, in one block or many, the whole sale cannot
-    be bought before `sale_start + sale_ramp_ms`;
+    be bought before `sale_start + sale_ramp_ms`. Released units that nobody
+    buys stay buyable and can be bought later all together, in one block, so
+    the protection is only as strong as the deployment's `sale_ramp_ms`;
   - locks `amount * price` lovelace for the team for the full proceeds
     duration from the purchase, and pays the launchpad fee on top.
 - **Selling out raises at least `min_raise`.** The launch requires
@@ -50,6 +58,11 @@ The guarantee is narrower than "the team gets no tokens":
 - **Unsold tokens return to the team only after its lock has fully vested.**
   The sale can be closed only after `close_after`, which is no earlier than
   the end of the team lock.
+- **Every bound above is the deployment's.** Opening delay, cap, ramp, raise
+  and the team lock's duration are the launchpad's immutable floors, and the
+  chain only rejects degenerate ones; a deployment with floors of 1 ms or
+  1 lovelace guarantees nothing meaningful. See [`launch.md`](launch.md),
+  "Deployment floors", for the preprod values.
 
 **Known limit: the team can buy through other wallets.** Nothing on-chain can
 tell a team wallet from a buyer's. A team that buys its own sale gets the
@@ -162,8 +175,12 @@ included between them). A purchase is accepted only if all of these hold:
      overflow. At `now_from = sale_start` nothing is released yet; the first
      unit is released `ceil(sale_ramp_ms / for_sale)` ms after the opening
      (at most `sale_ramp_ms`, since `for_sale >= 1`), a full capped purchase
-     after `max_buy_bps / 10_000` of the ramp (rounded up to the next
-     millisecond), and the whole sale exactly at `sale_start + sale_ramp_ms`.
+     at the latest after `max_buy_bps / 10_000` of the ramp (exactly
+     `ceil(floor(for_sale * max_buy_bps / 10_000) * sale_ramp_ms / for_sale)`
+     ms after the opening), and the whole sale exactly at
+     `sale_start + sale_ramp_ms`. Validity bounds advance one slot at a time,
+     so a purchase can use each of these moments from the first slot at or
+     after it.
 6. **Continuation.** Exactly one output goes to the sale script, and it:
    - sits at the spent UTxO's exact address, payment and stake credential;
    - carries the exact same inline datum;
@@ -293,7 +310,9 @@ The vesting contract's own `Claim`, once per proceeds lock, unchanged.
 - **S8 — Public opening.** No purchase can be included before `sale_start`,
   which is at least `min_sale_delay_ms` after the launch transaction's upper
   bound, and the `launch` policy requires `min_sale_delay_ms > 0`, so the
-  launcher cannot chain a purchase onto its own launch.
+  launcher cannot chain a purchase onto its own launch. How long the sale is
+  public before it opens is only as long as the deployment's
+  `min_sale_delay_ms`.
 - **S9 — Capped purchases.** No transaction buys more than `max_buy_bps` of
   `for_sale`, so buying the whole sale takes at least
   `ceil(10_000 / max_buy_bps)` transactions. They can chain inside one block,
@@ -305,6 +324,10 @@ The vesting contract's own `Claim`, once per proceeds lock, unchanged.
   reached when it is included. The whole sale cannot be bought before
   `sale_start + sale_ramp_ms`, and is buyable from then on (subject to the
   cap per transaction). The `launch` policy requires `sale_ramp_ms > 0`.
+  Released units that nobody buys stay buyable, so they can be bought later
+  all together, in one block: this is no sell-out before the ramp ends, not
+  a minimum pace, and it is only as strong as the deployment's
+  `sale_ramp_ms`.
 - **S11 — Purchases are never frozen by the fee.** The `launch` policy
   rejects a Settings treasury whose payment credential is the sale script:
   each purchase's fee output would otherwise be a second output at the sale
@@ -326,26 +349,32 @@ The vesting contract's own `Claim`, once per proceeds lock, unchanged.
   it is released.
 - **Nothing at the opening instant.** At `sale_start` the ramp has released
   nothing; the first unit becomes buyable `ceil(sale_ramp_ms / for_sale)` ms
-  later (at most `sale_ramp_ms`), and a full capped purchase after
-  `max_buy_bps / 10_000` of the ramp.
+  later (at most `sale_ramp_ms`), and a full capped purchase at the latest
+  after `max_buy_bps / 10_000` of the ramp (exactly
+  `ceil(floor(for_sale * max_buy_bps / 10_000) * sale_ramp_ms / for_sale)` ms
+  after the opening; validity bounds advance one slot at a time).
 - **A sale can be designed not to sell.** A launcher can set `sale_start` late,
-  even after `close_after`, and a deployment can choose a ramp that ends after
-  `close_after`; the unsold tokens then come back to the team at
-  `close_after`, after its own lock has fully vested, which is no better for
-  the team than locking them. The verifier shows the opening, ramp and close
+  even after `close_after`, or a `close_after` before the ramp ends, and a
+  deployment can choose a ramp that ends after `close_after`; the unsold
+  tokens, released or not, then come back to the team at `close_after`,
+  after its own lock has fully vested, which is no better for the team than
+  locking them. The verifier shows the opening, ramp and close
   times.
 - **Purchases after `close_after`.** Buying stays possible until the
   beneficiary closes the sale; such purchases still lock their proceeds for
   the full duration.
-- **Copies of a sale are indistinguishable on-chain (JD-A-003).** Anyone can
+- **Copies of a sale are indistinguishable on-chain.** Anyone can
   create a UTxO at the sale script with the same datum. It can only sell the
   tokens its creator put in it, and its proceeds still go to the real team's
   vesting, but no rule of the `sale` script can tell it from the genuine one.
   The genuine sale is found off-chain by following continuations: it is the
-  sale-script output of the mint transaction, then the sale-script output of
-  each transaction that spent it, up to the current UTxO. A buyer's wallet or
-  the verifier must do this; searching the sale address for a matching datum
-  is not enough.
+  sale-script output of the mint transaction, then the continuation of each
+  transaction that spent it with `Buy` (which has exactly one sale-script
+  output, rule 6), up to the current UTxO. A transaction that spends it with
+  `Close` ends the sale: it may create outputs at the sale script, even with
+  the genuine datum, but they are not the sale. A buyer's wallet or the
+  verifier must do this; searching the sale address for a matching datum is
+  not enough.
 
 ## Implementation
 

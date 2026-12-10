@@ -23,7 +23,8 @@ against: if the code and the spec disagree, one of them is wrong.
 
 - [`launch.md`](launch.md): the launch protocol: a token can only be minted if
   the team's share is locked in the linear vesting contract in the same
-  transaction, and the rest of the supply goes to one public sale.
+  transaction, and the rest of the supply goes to one public sale. It also
+  lists the deployment floors every guarantee depends on.
 - [`sale.md`](sale.md): the public sale: buyers pay a fixed price, after a
   public opening delay, as the sale is released linearly over a ramp, in
   capped purchases, and the ada each purchase pays is locked in the linear

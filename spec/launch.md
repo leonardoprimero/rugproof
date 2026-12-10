@@ -20,13 +20,21 @@ trusting the team, an auditor or the launchpad: if a token's policy id is a
 `launch` policy, at least `min_locked_bps` of its supply was locked for at
 least `min_vesting_ms` at the moment it came into existence, and the rest of
 the supply was put up for sale at a fixed price raising at least `min_raise` if
-it sells out. Any token beyond the locked share must be bought at that public
-price, no sooner than `min_sale_delay_ms` after the launch, no faster than the
-sale's linear release over `sale_ramp_ms`, in purchases of at most
+it sells out. Any token beyond the locked share is either bought at that
+public price, no sooner than `min_sale_delay_ms` after the launch, no faster
+than the sale's linear release over `sale_ramp_ms`, in purchases of at most
 `max_buy_bps` of the sale, with the money locked for the team for the full
-proceeds duration (at least `min_vesting_ms`) from each purchase. The vesting
-contract has no way to release locked funds early, to the team or to anyone
-else. So the team cannot dump its locked tokens or take the raise at once.
+proceeds duration (at least `min_vesting_ms`) from each purchase; or, if
+nobody buys it, returns to the team only after the sale's `close_after`,
+which is no earlier than the end of the team's own lock. The launcher chooses
+the sale's opening and close times, so it may make the ramp end after
+`close_after`; the units not yet released then return to the team at close.
+The vesting contract has no way to release locked funds early, to the team or
+to anyone else. So the team cannot dump its locked tokens or take the raise at
+once.
+
+Each of these guarantees is only as strong as the launchpad's floors, which
+are fixed when it is deployed (see "Deployment floors" below).
 
 What this does **not** promise: the team can still buy its own sale through
 other wallets, at the public price, at the ramp's pace, with the money locked
@@ -223,15 +231,59 @@ The sale's transactions; see [`sale.md`](sale.md).
 - **I12 — No buying in the dark.** The sale opens at least
   `min_sale_delay_ms > 0` after the launch's upper bound, so no purchase, the
   team's included, can be chained onto the launch before the sale is public,
-  and no purchase takes more than `max_buy_bps` of it.
-- **I13 — No sell-out in one block.** The sale's `sale_ramp_ms` is the
-  launchpad's, and positive: the `sale` validator lets at most the elapsed
-  share of the ramp be sold in total, so chained purchases in one block take
-  at most what has been released, and the whole sale needs at least
-  `sale_ramp_ms` from its opening.
+  and no purchase takes more than `max_buy_bps` of it. How long the sale is
+  public before it opens is only as long as the deployment's
+  `min_sale_delay_ms`.
+- **I13 — No sell-out before the ramp ends.** The sale's `sale_ramp_ms` is
+  the launchpad's, and positive: the `sale` validator lets at most the elapsed
+  share of the ramp be sold in total, so chained purchases take at most what
+  has been released, and the whole sale cannot be bought before
+  `sale_start + sale_ramp_ms`. Released units that nobody buys stay buyable:
+  they can be bought later all together, in one block (in capped purchases).
+  The protection is only as strong as the deployment's `sale_ramp_ms`: a ramp
+  of a millisecond releases the whole sale at once.
 - **I14 — Purchases cannot be frozen by Settings.** The Settings treasury
   cannot be at the sale script, so a purchase's fee output is never taken for
   a second sale output.
+
+## Deployment floors
+
+Every guarantee above holds only as strongly as the launchpad's six floors,
+which are immutable once it is deployed: `min_locked_bps`, `min_vesting_ms`,
+`min_raise`, `min_sale_delay_ms`, `max_buy_bps` and `sale_ramp_ms`. The chain
+does not judge whether they are meaningful; the `launch` policy only rejects
+degenerate ones (rule 1): `min_raise`, `min_sale_delay_ms` and `sale_ramp_ms`
+must be positive and `max_buy_bps` in `1..10_000`. `min_locked_bps` and
+`min_vesting_ms` have no on-chain floor of their own (every lock is still
+positive and has a length, rule 4), and `min_vesting_ms` alone also bounds
+when the sale can be closed, since `close_after` only has to be no earlier
+than the end of the team lock. So a deployment whose floors are 1 ms or
+1 lovelace is accepted and guarantees nothing meaningful: its tokens can be
+locked for a millisecond, sold out a millisecond after opening, and the sale
+closed right after.
+
+The floors are parameters of the `launch` policy, so they are part of every
+token's policy id (I5). A token launched on a different deployment, with
+weaker floors, has a policy id that this launchpad's parameters do not
+recompute: it is not a launch of this launchpad, and the verifier rejects it
+(see "Verifying a token"). The command-line tool refuses weak floors on a
+public network.
+
+The preprod deployment uses:
+
+| Floor or setting                     | Value                                   |
+|--------------------------------------|-----------------------------------------|
+| `min_locked_bps`                     | 2000 (20% of the supply)                |
+| `min_vesting_ms`                     | 180 days                                |
+| `min_raise`                          | 1,000 ADA                               |
+| `min_sale_delay_ms`                  | 10 minutes                              |
+| `max_buy_bps`                        | 500 (5% of the sale per purchase)       |
+| `sale_ramp_ms`                       | 3 days                                  |
+| Sale fee (Settings `sale_fee_bps`)   | 100 (1% of each purchase, paid on top)  |
+| Launch fee (Settings `launch_fee`)   | 25 ADA                                  |
+
+The two fees are Settings, not floors: the admin can change them for new
+launches, and each sale keeps the sale fee it was launched with.
 
 ## Verifying a token
 
@@ -244,9 +296,12 @@ from that transaction's output at the vesting script, and what is left of the
 lock from the vesting script's current UTxOs at the same address and with the
 same datum. The sale, if any, is that transaction's output at the sale script.
 Its `SaleDatum` never changes, but anyone can create a copy with the same datum
-(JD-A-003), so the live sale is found by following continuations: from the
-mint transaction's sale output, the sale-script output of each transaction
-that spent it, up to the current UTxO (see [`sale.md`](sale.md)). The price,
+, so the live sale is found by following continuations: from the
+mint transaction's sale output, follow each transaction that spent it with
+`Buy`, which has exactly one sale-script output, its continuation, up to the
+current UTxO. A transaction that spends it with `Close` ends the sale: it may
+create outputs at the sale script, even with the same datum, but they are not
+the sale (see [`sale.md`](sale.md)). The price,
 `for_sale`, cap, release ramp, opening and close times are read from that
 datum, and the purchases from those transactions.
 
