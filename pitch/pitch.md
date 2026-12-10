@@ -9,15 +9,12 @@ author: "Leonardo Caliva · Cardano DevX Hackathon · December 2026"
 Most new tokens are launched by people who can walk away with the money the next
 morning, and buyers have no practical way to tell which ones.
 
-- Solidus Labs analysed about 7 million tokens launched on Pump.fun and found
-  that 98.6% showed rug-pull or pump-and-dump behaviour; only 97,000 kept at
-  least USD 1,000 of liquidity [1].
-- In February 2025 the LIBRA token, promoted by Argentina's president, lost
-  about 94% of its value within hours after insiders cashed out roughly
-  USD 107 million [2].
+- Solidus Labs analysed about 7 million tokens launched on one large Solana
+  launchpad and found that 98.6% showed rug-pull or pump-and-dump behaviour;
+  only 97,000 kept at least USD 1,000 of liquidity [1].
 - DappRadar reports fewer rug pulls in 2025 than in 2024, but larger ones, and
-  mostly memecoins [3]. Chainalysis estimates USD 17 billion stolen in crypto
-  scams and fraud in 2025 [4].
+  mostly memecoins [2]. Chainalysis estimates USD 17 billion stolen in crypto
+  scams and fraud in 2025 [3].
 
 The people who lose are rarely traders. They are students and first-time buyers
 who trusted someone presenting as an expert. Today the tools they are offered
@@ -49,12 +46,13 @@ pass.
 ## What is built
 
 | Piece | Status |
-|---|---|
+|------------------------------------------|------|
 | `launch` minting policy (Aiken), 27 tests, independently verified against the real vesting validator | Done |
 | Launch and claim transaction builders, CLI, end-to-end test on a local devnet | Done |
 | Settings (pause, fee, treasury) on ContractsLibrary Settings | Done |
 | Verifier: recomputes the policy id from the launch transaction, no registry | Done |
 | Web app: verify, launch and claim, started with one command | Done |
+| Deployed on preprod and tested end to end with a browser wallet: a token launched, verified and claimed | Done |
 
 The project was generated with `cardano-init` and composes three ContractsLibrary
 pieces as published: linear vesting, Settings and pluggable credentials. We wrote
@@ -74,22 +72,48 @@ one validator, about 100 lines of logic.
 
 ## Market
 
-Cardano has passed 11 million token policies [5]. Demand for launch tooling on
-Cardano pays: Snek.fun, a memecoin launchpad, reported more than 78 million ADA
-of trading volume in its first year [6], on which it charges a 1% platform fee
-[7]. Launch tooling earns money on Cardano today, and none of it gives the buyer
-a guarantee about the team.
+Cardano has passed 11 million token policies [4], and launch tooling already
+earns money on it: Snek.fun, a memecoin launchpad, reported more than 78 million
+ADA of trading volume in its first year [5], on which it charges a 1% platform
+fee [6], plus 25 ADA for each token created [7].
 
-Our customers are the teams that want to be believed: projects that intend to
-stay and need a way to prove it that costs less than an audit and says more than
-a promise.
+The market is real, but memecoin activity is falling. A third-party dashboard
+counts 23,584 Snek.fun launches since August 2024 [8], yet Cardano's app directory records only 864
+Snek.fun transactions in the 30 days to 5 December 2026 [9]. Solada, another
+Cardano launchpad, had launched 886 coins by 7 December 2026 [10]. This is why
+the plan below targets teams, verification and integrations rather than
+memecoin volume.
+
+### Pricing benchmarks
+
+Teams already pay to make their allocation credible:
+
+| Service | What it charges | Who pays | Source |
+|-------------|------------------------|------------------|----|
+| Team Finance | USD 150 per token lock, paid in the chain's native token | Teams locking an allocation | [11] |
+| UNCX (Ethereum) | 0.05 ETH + 0.1% of the vested tokens | Teams vesting an allocation | [12] |
+| PinkSale | 1 BNB + 5% of the funds raised | Teams running a presale | [13] |
+| Snek.fun (Cardano) | 25 ADA per memecoin created | Memecoin creators | [7] |
+
+Rugproof's customer is a team with a real allocation that wants to be believed:
+the segment that pays Team Finance and UNCX today. It is not the memecoin
+creator, whose launch by design has no team allocation to lock. The difference
+from the lock services is that they hold tokens after the token exists; with
+Rugproof the lock is a condition for the token to exist at all, and anyone can
+check it.
 
 ## Business model
 
 Three revenue lines, in the order we will turn them on.
 
 1. **Launch fee.** A flat fee per launch, paid on-chain to the treasury and
-   enforced by the policy. It is already implemented. Proposed: 25 ADA.
+   enforced by the policy. It is already implemented: the preprod deployment
+   charges 25 ADA for testing. The fee lives in the Settings UTxO, not in the
+   policy, so the admin sets the mainnet fee without touching the policy or its
+   floors. Proposed mainnet fee: **1,000 ADA, about USD 128** at ADA = USD 0.128
+   on 10 December 2026 [14], below Team Finance's USD 150 for a lock alone [11].
+   For that price a team gets the token, the lock and a public proof in one
+   transaction.
 2. **Verification API and badge.** Wallets, DEXs, aggregators and explorers
    query "is this token Rugproof, and what is locked?" and show a badge. The
    check itself stays free and open; what is sold is a hosted, indexed,
@@ -102,22 +126,39 @@ Three revenue lines, in the order we will turn them on.
 Costs are low by design: no backend is needed to launch or to verify, and the
 web app is static.
 
-| | Conservative | Base | Ambitious |
-|---|---:|---:|---:|
-| Launches per year | 150 | 600 | 2,400 |
-| Launch fee revenue (25 ADA each) | 3,750 ADA | 15,000 ADA | 60,000 ADA |
-| API customers (at 400 ADA per month) | 2 | 8 | 20 |
-| API revenue per year | 9,600 ADA | 38,400 ADA | 96,000 ADA |
-| Partner launches (rev share 10 ADA each) | 0 | 1,000 | 6,000 |
-| Partner revenue per year | 0 | 10,000 ADA | 60,000 ADA |
-| **Total revenue per year** | **13,350 ADA** | **63,400 ADA** | **216,000 ADA** |
+| Assumption | Conservative | Base | Ambitious |
+|------------------------------|----------:|----------:|----------:|
+| Launches per year | 50 | 200 | 800 |
+| Launch fee revenue (1,000 ADA each) | 50,000 ADA | 200,000 ADA | 800,000 ADA |
+| API customers (500 ADA a month each) | 0 | 2 | 6 |
+| API revenue per year | 0 ADA | 12,000 ADA | 36,000 ADA |
+| Partner launches (250 ADA revenue share each) | 0 | 50 | 200 |
+| Partner revenue per year | 0 ADA | 12,500 ADA | 50,000 ADA |
+| **Total revenue per year** | **50,000 ADA** | **224,500 ADA** | **886,000 ADA** |
 | Running costs per year (hosting, indexer, domain) | 3,000 ADA | 6,000 ADA | 15,000 ADA |
-| **Operating result per year** | **10,350 ADA** | **57,400 ADA** | **201,000 ADA** |
+| **Operating result per year** | **47,000 ADA** | **218,500 ADA** | **871,000 ADA** |
+| Total revenue in USD | USD 6,400 | USD 28,736 | USD 113,408 |
+| Running costs in USD | USD 384 | USD 768 | USD 1,920 |
+| **Operating result in USD** | **USD 6,016** | **USD 27,968** | **USD 111,488** |
 
-Every figure in this table is an assumption, not a measurement. The one-off cost
-before mainnet is a security audit of a single small validator; we treat it as
-the first use of prize or grant money, and the base case repays an audit of
-30,000 ADA in about six months.
+USD figures use ADA = USD 0.128 [14] and move with the ADA price. Only the price
+is a measurement; every other row is an assumption:
+
+- **Launch fee:** 1,000 ADA, set just below the Team Finance benchmark [11].
+- **Launches:** the base case needs about 17 team launches a month, a small
+  share of the launch activity Cardano has already shown [8]-[10].
+- **API:** 500 ADA (about USD 64) a month per customer; none in the
+  conservative case.
+- **Partners:** 250 ADA (about USD 32) per partner launch, a quarter of our
+  own fee.
+- **Running costs:** a static site, a paid chain-indexer plan and a domain.
+
+The one-off cost before mainnet is a security audit. Rugproof adds a single
+small validator; simple smart-contract audits typically cost USD 5,000-20,000
+[15]. The base case earns about USD 2,331 a month, so it repays the upper end
+(USD 20,000, about 156,250 ADA) in about 9 months; the conservative case
+repays the lower end (USD 5,000) in about 10 months. We treat the audit as the
+first use of prize or grant money.
 
 The business does not depend on token speculation. It earns when honest teams
 launch and when platforms want to show their users which teams are locked.
@@ -126,7 +167,7 @@ launch and when platforms want to show their users which teams are locked.
 
 1. **Mainnet, audited.** One validator to audit; the rest is ContractsLibrary.
 2. **First ten launches by hand**, with teams from the Latin American Cardano
-   community, where the LIBRA case made the problem concrete for everyone.
+   community.
 3. **Verifier first.** The verifier is useful before a single token launches
    through us: it tells a buyer that a token is *not* locked. That brings the
    buyers, and buyers are what teams follow.
@@ -145,11 +186,31 @@ Leonardo Caliva, software developer, Argentina. Built solo during the hackathon.
 
 ## Sources
 
-1. Solidus Labs, "Solana Rug Pulls & Pump-and-Dumps", May 2025, as reported by
-   CoinDesk: coindesk.com/business/2025/05/07/98-of-tokens-on-pump-fun-have-been-rug-pulls-or-an-act-of-fraud-new-report-says
-2. Cointelegraph, 15 Feb 2025: cointelegraph.com/news/milei-libra-token-scandal-107m-rug-pull
-3. DappRadar, as reported by Cointelegraph, 18 Apr 2025: cointelegraph.com/news/2025-shaping-up-fewer-but-more-impactful-rugpulls-dapp-radar
-4. Chainalysis, "2026 Crypto Crime Report: Scams", 13 Jan 2026: chainalysis.com/blog/crypto-scams-2026
-5. Blocknews, 29 Nov 2025: blocknews.com/cardano-crosses-11-million-token-policies-here-is-why-this-milestone-matters-for-its-next-phase-of-growth
-6. Weekly Cardano Digest #91, 15 Sep 2025: cardanonewsletter.com/p/91
-7. Snek.fun documentation, "Trading fees": docs.snek.fun/how-it-works/trading-fees
+1. Solidus Labs study on Solana rug pulls and pump-and-dumps, May 2025, as
+   reported by CoinDesk, 7 May 2025:
+   <https://coindesk.com/business/2025/05/07/98-of-tokens-on-pump-fun-have-been-rug-pulls-or-an-act-of-fraud-new-report-says>
+2. DappRadar, as reported by Cointelegraph, 18 Apr 2025:
+   <https://cointelegraph.com/news/2025-shaping-up-fewer-but-more-impactful-rugpulls-dapp-radar>
+3. Chainalysis, "2026 Crypto Crime Report: Scams", 13 Jan 2026:
+   <https://chainalysis.com/blog/crypto-scams-2026/>
+4. Blocknews, 29 Nov 2025:
+   <https://blocknews.com/cardano-crosses-11-million-token-policies-here-is-why-this-milestone-matters-for-its-next-phase-of-growth>
+5. Weekly Cardano Digest #91, 15 Sep 2025: <https://cardanonewsletter.com/p/91>
+6. Snek.fun documentation, "Trading fees":
+   <https://docs.snek.fun/how-it-works/trading-fees>
+7. BeInCrypto, 7 Sep 2024, Snek.fun token creation fee:
+   <https://beincrypto.com/snek-fun-triggers-cardano-record-volume/>
+8. RealTap, Snek.fun statistics, December 2026: <https://realtap.app/snekfun>
+9. Cardano.org app directory, Snek.fun, snapshot 5 Dec 2026:
+   <https://cardano.org/apps/snek-fun/>
+10. Solada, "How it works", 7 Dec 2026: <https://solada.fun/how-it-works>
+11. Team Finance documentation, "Pricing":
+    <https://docs.team.finance/team-finance-pricing>
+12. UNCX documentation, "Token vesting" fees:
+    <https://docs.uncx.network/availability-and-fees/fees/token-vesting/>
+13. PinkSale documentation, "Service fees":
+    <https://docs.pinksale.finance/service-fees>
+14. CoinGecko, Cardano (ADA) price, 10 Dec 2026:
+    <https://coingecko.com/en/coins/cardano>
+15. Web3 Security, "Audit pricing guide":
+    <https://web3security.ai/learn/audit-pricing-guide/>

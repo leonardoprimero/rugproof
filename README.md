@@ -62,11 +62,16 @@ rugproof/
 
 ## Quick Start
 
+Prerequisites: [just](https://github.com/casey/just), [Aiken](https://aiken-lang.org) (also needed by `just frontend`, which builds the blueprint), Node.js 22 or later with npm, and, for the devnet end-to-end test, [Yaci DevKit](https://github.com/bloxbean/yaci-devkit) (`npm install -g @bloxbean/yaci-devkit`; its node is x86_64, so Apple silicon needs Rosetta 2).
+
 ```bash
 just build    # Build all components (on-chain first, so the blueprint exists)
 just test     # Build the blueprint, then run every component's tests in order
+just frontend # Serve the web app against preprod (needs a provider key, see Frontend)
 just clean    # Remove build artifacts
 ```
+
+Without Yaci DevKit, `just test` skips the devnet end-to-end test and still passes. Run `CARDANO_INIT_REQUIRE_DEVNET=1 just test` to make a missing devnet fail instead; the end-to-end test takes about five minutes.
 
 ## Development
 
@@ -102,8 +107,8 @@ The `launch` minting policy (see [`spec/launch.md`](spec/launch.md)) builds on t
 Both ship precompiled in `@contracts-library/meshjs`, so they aren't in `blueprint/plutus.json`. Drive the launchpad from the off-chain component, deploying it before launching any token:
 
 ```bash
-# Settings with a 5 ADA fee to <treasury>; every launch locks >= 20% for >= 180 days.
-just -f off-chain/Justfile settings-init 5000000 <treasury> 2000 15552000000   # saves launchpad.json
+# Settings with a 25 ADA fee (the preprod deployment's) to <treasury>; every launch locks >= 20% for >= 180 days.
+just -f off-chain/Justfile settings-init 25000000 <treasury> 2000 15552000000  # saves launchpad.json
 just -f off-chain/Justfile launch <name> <supply> <locked> <vesting_ms>
 just -f off-chain/Justfile claim <launch-or-claim-tx-hash>                     # claim what has vested
 just -f off-chain/Justfile pause                                               # launching now fails
@@ -148,7 +153,7 @@ just test-integration
 
 ## Network
 
-The active network is controlled by a single variable — `CARDANO_NETWORK` in [`.env`](.env) — which every component reads at runtime. This project is generated for **preview**:
+The off-chain CLI and tests pick their network from one variable, `CARDANO_NETWORK` in [`.env`](.env). cardano-init generated the project for **preview**, and that file keeps the default; the launchpad was deployed with `CARDANO_NETWORK=preprod` set in the shell. The web app does not read this variable: it always uses the network in [`frontend/launchpad.json`](frontend/launchpad.json), which is preprod.
 
 ```bash
 CARDANO_NETWORK=preview
