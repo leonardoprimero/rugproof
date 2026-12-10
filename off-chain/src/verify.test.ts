@@ -154,6 +154,42 @@ describe.runIf(bundled)("verifyLaunch", () => {
     });
   });
 
+  // Blockfrost answers 404, not an empty list, for a policy id with no token,
+  // and Mesh's provider throws the response as JSON text.
+  const providerError = (status: number) =>
+    JSON.stringify({ data: { status_code: status, error: "x", message: "x" }, headers: {} });
+
+  it("gives a negative report when the provider answers 404 for the policy id", async () => {
+    const { chain } = fakeChain("ab".repeat(28), [SEED]);
+    const unrelated = "cd".repeat(28);
+    const missing: ChainReader = {
+      ...chain,
+      get: async (path) => {
+        if (path === `assets/policy/${unrelated}`) throw providerError(404);
+        return chain.get(path);
+      },
+    };
+
+    expect(await verifyLaunch(missing, DEPLOYMENT, unrelated)).toEqual({
+      policyId: unrelated,
+      launched: false,
+      reason: "not-found",
+    });
+  });
+
+  it("throws when the provider fails for another reason", async () => {
+    const { chain } = fakeChain("ab".repeat(28), [SEED]);
+    const unrelated = "cd".repeat(28);
+    const failing: ChainReader = {
+      ...chain,
+      get: async () => {
+        throw providerError(500);
+      },
+    };
+
+    await expect(verifyLaunch(failing, DEPLOYMENT, unrelated)).rejects.toBe(providerError(500));
+  });
+
   it("gives a negative report when a lock is present but the policy id does not recompute", async () => {
     // Same transaction shape, vesting output included, but the policy is not
     // the launchpad's `launch` policy applied to any of the inputs.

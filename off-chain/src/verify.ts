@@ -118,6 +118,19 @@ function vestingDatumOf(output: TxOutput): VestingDatum | undefined {
   return tryVestingDatum(output.inline_datum);
 }
 
+/**
+ * Blockfrost answers 404, not an empty list, for a policy id with no token.
+ * Mesh's provider throws the response as JSON text.
+ */
+function isNotFound(error: unknown): boolean {
+  if (typeof error !== "string") return false;
+  try {
+    return JSON.parse(error)?.data?.status_code === 404;
+  } catch {
+    return false;
+  }
+}
+
 const datumKey = (d: VestingDatum) =>
   JSON.stringify(d, (_, v) => (typeof v === "bigint" ? v.toString() : v));
 
@@ -144,7 +157,12 @@ export async function verifyLaunch(
   });
 
   // A launch mints one asset name, once: any other history is not a launch.
-  const assets: { asset: string }[] = await chain.get(`assets/policy/${policyId}`);
+  const assets: { asset: string }[] = await chain
+    .get(`assets/policy/${policyId}`)
+    .catch((error: unknown) => {
+      if (isNotFound(error)) return [];
+      throw error;
+    });
   if (assets.length === 0) return negative("not-found");
   if (assets.length > 1) return negative("not-launch");
   const unit = assets[0]!.asset;
