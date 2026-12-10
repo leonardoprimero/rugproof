@@ -126,10 +126,10 @@ fn is_team_lock(
                 start_time >= valid_until,
                 // ...and lasts at least the minimum duration.
                 end_time - start_time >= min_vesting_ms,
-                // Whatever floors the policy was deployed with, the lock is one
-                // the vesting contract can actually pay out: something is
-                // locked, the schedule has a length, and the locker can only
-                // recover what is left after it ends.
+                // Whatever floors the policy was deployed with, the lock is
+                // well-formed for the vesting contract: something is locked and the
+                // schedule has a length, so it can be claimed, and the locker can
+                // only recover what is left after it ends.
                 locked > 0,
                 end_time > start_time,
                 recovery_time > end_time,
@@ -521,4 +521,15 @@ test fail_launch_with_fee_tagged_for_another_launch() fail {
   let tag: Data = test_settings_policy
   let fee = Output { ..fee_output(), datum: InlineDatum(tag) }
   run(launch_tx([minimal_lock(), fee]))
+}
+
+test success_launch_with_the_smallest_lock_at_zero_floors() {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(1),
+    1,
+    test_valid_until,
+    test_valid_until + 1,
+  )
+  run_with_floors(launch_tx([lock, fee_output()]), 0, 0)
 }

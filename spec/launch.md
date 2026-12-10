@@ -127,10 +127,10 @@ The vesting contract's own transactions, unchanged.
   the fee and the treasury.
 - **I6 — One fee per launch.** The fee output is tagged with the policy id, so
   when several launches share a transaction each one needs its own payment.
-- **I7 — Claimable lock.** Every accepted lock is one the vesting contract can
-  pay out: a positive quantity, a schedule with a length, and a recovery time
-  after the schedule ends. This holds even for a launchpad deployed with zero
-  floors, so the policy never accepts a lock that could not be claimed.
+- **I7 — Well-formed lock.** Every accepted lock has a positive quantity and a
+  schedule with a length, so the beneficiary can claim it, and a recovery time
+  after the schedule ends, so the locker's recovery path is valid. This holds
+  even for a launchpad deployed with zero floors.
 
 ## Verifying a token
 
