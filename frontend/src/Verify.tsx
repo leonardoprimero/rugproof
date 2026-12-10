@@ -8,7 +8,7 @@ import {
 
 import type { Launchpad } from "./config";
 import { ada, amount, date, duration, percent, share, short, tokenName } from "./format";
-import { errorMessage, Floors, FloorsList } from "./common";
+import { errorMessage, Floors, FloorsList, nextRelease, PolicyIdInput } from "./common";
 
 type State =
   | { status: "idle" }
@@ -59,15 +59,7 @@ export function Verify(props: {
       <Floors launchpad={props.launchpad} />
       <form onSubmit={check} className="row">
         <label htmlFor="policy-id">Policy id</label>
-        <input
-          id="policy-id"
-          value={props.policyId}
-          onChange={(e) => props.onPolicyId(e.target.value)}
-          placeholder="56 characters, 0-9 and a-f"
-          spellCheck={false}
-          autoComplete="off"
-          required
-        />
+        <PolicyIdInput id="policy-id" value={props.policyId} onChange={props.onPolicyId} />
         <button type="submit" disabled={state.status === "checking"}>
           {state.status === "checking" ? "Checking…" : "Check token"}
         </button>
@@ -98,20 +90,56 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
 
   const { lock, supply } = report;
   const name = tokenName(report.assetName);
+  const floor = report.floors.minLockedBps;
+  // The lock is checked against the floor at launch; it then vests on its
+  // schedule, so what is still locked now is below the floor by design.
+  const atLaunch = (
+    <li>
+      Locked at launch: {amount(lock.locked)} {name} ({percent(lock.shareBps)} of the supply
+      {lock.shareBps >= floor
+        ? `, at or above the ${percent(floor)} floor`
+        : `, below the ${percent(floor)} floor`}
+      ).
+    </li>
+  );
+  const started = report.now > lock.startTime;
+  const stillNow = (
+    <li>
+      Still locked now: {amount(lock.stillLocked)} ({share(lock.stillLocked, supply)} of the
+      supply)
+      {started
+        ? lock.stillLocked > 0n
+          ? `, the rest has vested on schedule since ${date(lock.startTime)}.`
+          : `: all of it has vested on schedule, from ${date(lock.startTime)} to ${date(lock.endTime)}.`
+        : `: nothing has vested yet; release starts ${date(lock.startTime)}.`}
+    </li>
+  );
   return (
     <>
       {lock.stillLocked > 0n ? (
-        <p className="verdict good">
-          Yes. {amount(lock.stillLocked)} {name} ({share(lock.stillLocked, supply)} of the supply)
-          stay locked and can't be sold until they vest; the last of them unlock on{" "}
-          {date(lock.endTime)}.
-          {report.freeAtLaunch === 0n && " The team received no free tokens at launch."}
-        </p>
+        <div className="verdict good" data-state="verdict">
+          <p>
+            Yes. The team's share was locked when the token was created and is released only
+            gradually: what is still locked can't be sold until it vests, and the last of it
+            unlocks on {date(lock.endTime)}.
+            {report.freeAtLaunch === 0n && " The team received no free tokens at launch."}
+          </p>
+          <ul>
+            {atLaunch}
+            {stillNow}
+          </ul>
+        </div>
       ) : (
-        <p className="verdict warn">
-          Not any more. The team's lock fully vested on {date(lock.endTime)}, so the team can now
-          sell all of its share.
-        </p>
+        <div className="verdict warn" data-state="verdict">
+          <p>
+            Not any more. The team's lock fully vested on {date(lock.endTime)}, so the team can now
+            sell all of its share.
+          </p>
+          <ul>
+            {atLaunch}
+            {stillNow}
+          </ul>
+        </div>
       )}
 
       <FloorsList floors={report.floors} />
@@ -130,7 +158,8 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
         </dd>
         <dt>Locked at launch</dt>
         <dd>
-          {amount(lock.locked)} ({percent(lock.shareBps)} of the supply)
+          {amount(lock.locked)} ({percent(lock.shareBps)} of the supply; the floor applies here, at
+          launch)
         </dd>
         <dt>Release schedule</dt>
         <dd>
@@ -141,8 +170,10 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
         <dd>
           {amount(lock.vested)} ({share(lock.vested, lock.locked)} of the lock)
         </dd>
-        <dt>Still locked</dt>
-        <dd>{amount(lock.stillLocked)}</dd>
+        <dt>Still locked now</dt>
+        <dd>
+          {amount(lock.stillLocked)} ({share(lock.stillLocked, supply)} of the supply)
+        </dd>
         <dt>Taken out of the lock</dt>
         <dd>{amount(lock.withdrawn)}</dd>
         <dt>Who receives the released tokens</dt>
@@ -271,8 +302,8 @@ function SaleSection({ sale, name, now }: { sale: SaleReport; name: string; now:
           <>
             <dt>Buyable now</dt>
             <dd>{amount(sale.buyableNow ?? 0n)} in one purchase</dd>
-            <dt>Next unit released at</dt>
-            <dd>{sale.nextUnitAt === null ? "Everything is released" : date(sale.nextUnitAt)}</dd>
+            <dt>Next release</dt>
+            <dd>{nextRelease(sale, Date.now(), date)}</dd>
           </>
         )}
         <dt>Most one purchase can take</dt>

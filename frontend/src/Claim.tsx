@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import type { UTxO } from "@meshsdk/core";
 import {
   isProceedsLockDatum,
@@ -6,16 +6,25 @@ import {
   type LaunchReport,
   Launchpad as LaunchpadTx,
   proceedsAddress,
-  type SaleDatum,
   type SaleReport,
   tryVestingDatum,
   verifyLaunch,
 } from "rugproof-off-chain";
 
-import { errorMessage, WalletPicker } from "./common";
+import {
+  errorMessage,
+  PolicyIdInput,
+  type Signable,
+  TxSteps,
+  useChainWait,
+  useTx,
+  WaitNote,
+  WalletPicker,
+} from "./common";
 import type { Launchpad } from "./config";
 import { ada, amount, date, short, tokenName } from "./format";
-import type { Wallet } from "./wallet";
+import { saleDatumOf } from "./quote";
+import { usable, type Wallet } from "./wallet";
 
 type Report = Extract<LaunchReport, { launched: true }>;
 
@@ -36,11 +45,8 @@ type Lookup =
   | { status: "found"; report: Report; proceeds: ProceedsLock[] }
   | { status: "none"; message: string };
 
-type Action =
-  | { status: "idle" }
-  | { status: "working"; step: string }
-  | { status: "done"; what: string; txHash: string }
-  | { status: "error"; message: string };
+/** What a claim or close spends: the UTxO the refreshed lookup must no longer show. */
+type Pending = { what: string; spent: string };
 
 /** What the library's linear vesting has released of `total` at `now`. */
 function vestedAt(total: bigint, start: number, end: number, now: number): bigint {
@@ -49,72 +55,84 @@ function vestedAt(total: bigint, start: number, end: number, now: number): bigin
   return (total * BigInt(now - start)) / BigInt(end - start);
 }
 
-/** The sale's terms, as the report gives them. */
-function saleDatumOf(report: Report, sale: SaleReport): SaleDatum {
-  return {
-    policyId: report.policyId,
-    assetName: report.assetName,
-    price: sale.price,
-    forSale: sale.forSale,
-    maxBuyBps: sale.maxBuyBps,
-    saleRampMs: sale.saleRampMs,
-    saleStart: sale.saleStart,
-    beneficiary: sale.beneficiary,
-    proceedsDuration: sale.proceedsDuration,
-    closeAfter: sale.closeAfter,
-    feeBps: sale.feeBps,
-    treasury: sale.treasury,
-  };
+const refOf = (utxo: UTxO) => `${utxo.input.txHash}#${utxo.input.outputIndex}`;
+
+/** Every UTxO a lookup shows: the team lock's, the proceeds locks', the live sale's. */
+function shownRefs(lookup: Lookup): Set<string> {
+  if (lookup.status !== "found") return new Set();
+  const { report, proceeds } = lookup;
+  return new Set([
+    ...report.lock.utxos.map(refOf),
+    ...proceeds.map((p) => refOf(p.utxo)),
+    ...(report.sale?.utxo ? [refOf(report.sale.utxo)] : []),
+  ]);
 }
 
 export function Claim(props: {
   provider: LaunchpadProvider;
   launchpad: Launchpad;
   wallet: Wallet | null;
-  onWallet: (wallet: Wallet) => void;
+  onWallet: (wallet: Wallet | null) => void;
   policyId: string;
   onPolicyId: (policyId: string) => void;
 }) {
-  const { provider, launchpad, wallet } = props;
+  const { provider, launchpad } = props;
+  const wallet = usable(props.wallet);
   const [lookup, setLookup] = useState<Lookup>({ status: "idle" });
-  const [action, setAction] = useState<Action>({ status: "idle" });
+  // The claim or close being built and, once submitted, waited for.
+  const building = useRef<Pending | null>(null);
+  const [submitted, setSubmitted] = useState<Pending | null>(null);
+  const chainWait = useChainWait<Lookup>();
+  const tx = useTx(() => {
+    const done = building.current;
+    if (done === null || lookup.status !== "found") return;
+    setSubmitted(done);
+    const policyId = lookup.report.policyId;
+    // Read the locks again until the spent UTxO is gone from them.
+    void chainWait.start(
+      () => load(policyId),
+      (l) => l.status === "found" && !shownRefs(l).has(done.spent),
+      setLookup,
+    );
+  });
+
+  /** The token's report, then (one request later) the sale's ADA proceeds locks. */
+  async function load(policyId: string): Promise<Lookup> {
+    const report = await verifyLaunch(provider, launchpad.deployment, policyId);
+    if (!report.launched) {
+      return { status: "none", message: "This policy id is not a token launched through rugproof." };
+    }
+    const proceeds: ProceedsLock[] = [];
+    if (report.sale !== null) {
+      const terms = saleDatumOf(report, report.sale);
+      const utxos = await provider.fetchAddressUTxOs(proceedsAddress(report.sale.address));
+      for (const utxo of utxos) {
+        const datum = tryVestingDatum(utxo);
+        if (datum === undefined || !isProceedsLockDatum(datum, terms)) continue;
+        const total = datum.vesting[0]!.total;
+        const held = BigInt(utxo.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0");
+        const stillLocked = total - vestedAt(total, datum.startTime, datum.endTime, report.now);
+        proceeds.push({
+          utxo,
+          total,
+          held,
+          startTime: datum.startTime,
+          endTime: datum.endTime,
+          claimable: held > stillLocked ? held - stillLocked : 0n,
+        });
+      }
+    }
+    return { status: "found", report, proceeds };
+  }
 
   async function find(event: FormEvent) {
     event.preventDefault();
+    chainWait.stop();
+    setSubmitted(null);
+    if (!tx.busy) tx.reset();
     setLookup({ status: "finding" });
-    setAction({ status: "idle" });
     try {
-      const report = await verifyLaunch(
-        provider,
-        launchpad.deployment,
-        props.policyId.trim().toLowerCase(),
-      );
-      if (!report.launched) {
-        setLookup({ status: "none", message: "This policy id is not a token launched through rugproof." });
-        return;
-      }
-      // Then, one request later, the sale's ADA proceeds locks.
-      const proceeds: ProceedsLock[] = [];
-      if (report.sale !== null) {
-        const terms = saleDatumOf(report, report.sale);
-        const utxos = await provider.fetchAddressUTxOs(proceedsAddress(report.sale.address));
-        for (const utxo of utxos) {
-          const datum = tryVestingDatum(utxo);
-          if (datum === undefined || !isProceedsLockDatum(datum, terms)) continue;
-          const total = datum.vesting[0]!.total;
-          const held = BigInt(utxo.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0");
-          const stillLocked = total - vestedAt(total, datum.startTime, datum.endTime, report.now);
-          proceeds.push({
-            utxo,
-            total,
-            held,
-            startTime: datum.startTime,
-            endTime: datum.endTime,
-            claimable: held > stillLocked ? held - stillLocked : 0n,
-          });
-        }
-      }
-      setLookup({ status: "found", report, proceeds });
+      setLookup(await load(props.policyId.trim().toLowerCase()));
     } catch (err) {
       setLookup({ status: "none", message: `Could not look it up: ${errorMessage(err)}` });
     }
@@ -132,21 +150,18 @@ export function Claim(props: {
     });
   }
 
-  /** Build with `build`, have the wallet sign, submit, and report it as `what`. */
-  async function run(what: string, build: (tx: LaunchpadTx) => Promise<{ sign(): Promise<unknown>; submit(): Promise<unknown>; txHash: string }>) {
+  /** Build with `build` (spending `utxo`), show its network fee, then sign and submit on request. */
+  function run(what: string, utxo: UTxO, build: (tx: LaunchpadTx) => Promise<Signable>) {
     if (wallet === null) return;
-    try {
-      setAction({ status: "working", step: "Building the transaction…" });
-      const built = await build(launchpadTx(wallet));
-      setAction({ status: "working", step: "Waiting for your wallet to sign…" });
-      await built.sign();
-      setAction({ status: "working", step: "Submitting…" });
-      await built.submit();
-      setAction({ status: "done", what, txHash: built.txHash });
-    } catch (err) {
-      setAction({ status: "error", message: errorMessage(err) });
-    }
+    chainWait.stop();
+    setSubmitted(null);
+    building.current = { what, spent: refOf(utxo) };
+    void tx.prepare(what, () => build(launchpadTx(wallet)));
   }
+
+  // While a claim waits for the chain, its button says so; every button waits.
+  const waitingFor = chainWait.pending && submitted !== null ? submitted.spent : null;
+  const busy = tx.busy || chainWait.pending;
 
   return (
     <section aria-labelledby="claim-title">
@@ -155,18 +170,10 @@ export function Claim(props: {
         For the wallet that receives a launch's locked share: claim the tokens released so far, the
         ADA buyers paid as it is released, and close the sale once it may be closed.
       </p>
-      <WalletPicker launchpad={launchpad} wallet={wallet} onWallet={props.onWallet} />
+      <WalletPicker launchpad={launchpad} provider={provider} wallet={props.wallet} onWallet={props.onWallet} />
       <form onSubmit={find} className="row">
         <label htmlFor="claim-policy-id">Policy id</label>
-        <input
-          id="claim-policy-id"
-          value={props.policyId}
-          onChange={(e) => props.onPolicyId(e.target.value)}
-          placeholder="56 characters, 0-9 and a-f"
-          spellCheck={false}
-          autoComplete="off"
-          required
-        />
+        <PolicyIdInput id="claim-policy-id" value={props.policyId} onChange={props.onPolicyId} />
         <button type="submit" disabled={lookup.status === "finding"}>
           {lookup.status === "finding" ? "Looking…" : "Find the locks"}
         </button>
@@ -180,8 +187,9 @@ export function Claim(props: {
             <LockStatus
               report={lookup.report}
               wallet={wallet}
-              busy={action.status === "working"}
-              onClaim={(utxo) => run("the released tokens", (tx) => tx.claim(utxo))}
+              busy={busy}
+              waitingFor={waitingFor}
+              onClaim={(utxo) => run("the claim of the released tokens", utxo, (t) => t.claim(utxo))}
             />
             {lookup.report.sale !== null && (
               <SaleClaims
@@ -189,25 +197,38 @@ export function Claim(props: {
                 sale={lookup.report.sale}
                 proceeds={lookup.proceeds}
                 wallet={wallet}
-                busy={action.status === "working"}
-                onClaim={(utxo) => run("the released ADA", (tx) => tx.claim(utxo))}
-                onClose={(utxo) => run("the sale's close", async (tx) => (await tx.close(utxo)).built)}
+                busy={busy}
+                waitingFor={waitingFor}
+                onClaim={(utxo) => run("the claim of the released ADA", utxo, (t) => t.claim(utxo))}
+                onClose={(utxo) =>
+                  run("the sale's close", utxo, async (t) => (await t.close(utxo)).built)
+                }
               />
             )}
           </>
         )}
-        {action.status === "working" && <p>{action.step}</p>}
-        {action.status === "error" && <p className="verdict bad">Not done: {action.message}</p>}
-        {action.status === "done" && (
-          <p className="verdict good">
-            Submitted {action.what}. It reaches your wallet in a minute or two. Transaction:{" "}
-            <code>{action.txHash}</code>
-          </p>
+        <TxSteps tx={tx} failed="Not done" />
+        {tx.state.status === "submitted" && submitted !== null && (
+          <>
+            <p className="verdict good" data-state="submitted">
+              Submitted {tx.state.what}, with a network fee of {ada(tx.state.fee)}. It reaches your
+              wallet in a minute or two. Transaction: <code>{tx.state.txHash}</code>
+            </p>
+            <WaitNote
+              wait={chainWait.wait}
+              onRefresh={() => void chainWait.refresh()}
+              seen="The chain shows it: the amounts above are up to date."
+            />
+          </>
         )}
       </div>
     </section>
   );
 }
+
+/** The label of a claim button: what it does, or that its claim waits for the chain. */
+const claimLabel = (utxo: UTxO, waitingFor: string | null, label: string) =>
+  waitingFor === refOf(utxo) ? "Claim submitted, waiting for the chain…" : label;
 
 /** Is the connected wallet the key `beneficiary`? */
 const isMine = (beneficiary: { kind: string; hash: string }, wallet: Wallet | null) =>
@@ -226,6 +247,7 @@ function LockStatus(props: {
   report: Report;
   wallet: Wallet | null;
   busy: boolean;
+  waitingFor: string | null;
   onClaim: (utxo: UTxO) => void;
 }) {
   const { lock } = props.report;
@@ -255,7 +277,7 @@ function LockStatus(props: {
         <p>Nothing is left in this lock.</p>
       ) : (
         <button type="button" onClick={() => props.onClaim(utxo)} disabled={claimable <= 0n || props.busy}>
-          Claim the released {name}
+          {claimLabel(utxo, props.waitingFor, `Claim the released ${name}`)}
         </button>
       )}
     </>
@@ -268,6 +290,7 @@ function SaleClaims(props: {
   proceeds: ProceedsLock[];
   wallet: Wallet | null;
   busy: boolean;
+  waitingFor: string | null;
   onClaim: (utxo: UTxO) => void;
   onClose: (utxo: UTxO) => void;
 }) {
@@ -315,7 +338,7 @@ function SaleClaims(props: {
                       onClick={() => props.onClaim(p.utxo)}
                       disabled={p.claimable <= 0n || props.busy}
                     >
-                      Claim
+                      {claimLabel(p.utxo, props.waitingFor, "Claim")}
                     </button>
                   )}
                 </td>
@@ -339,7 +362,9 @@ function SaleClaims(props: {
         <NotYours hash={sale.beneficiary.hash} />
       ) : (
         <button type="button" onClick={() => props.onClose(sale.utxo!)} disabled={props.busy}>
-          Close the sale and take back {amount(sale.remaining ?? 0n)} unsold {name}
+          {props.waitingFor === refOf(sale.utxo)
+            ? "Close submitted, waiting for the chain…"
+            : `Close the sale and take back ${amount(sale.remaining ?? 0n)} unsold ${name}`}
         </button>
       )}
     </>

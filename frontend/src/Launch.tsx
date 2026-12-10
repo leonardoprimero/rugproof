@@ -12,10 +12,10 @@ import {
   saleTerms,
 } from "rugproof-off-chain";
 
-import { errorMessage, Floors, FloorsList, WalletPicker } from "./common";
+import { errorMessage, Floors, FloorsList, TxSteps, useTx, WalletPicker } from "./common";
 import type { Launchpad } from "./config";
 import { ada, amount, date, duration, parseAda, percent } from "./format";
-import type { Wallet } from "./wallet";
+import { usable, type Wallet } from "./wallet";
 
 const DAY_MS = 86_400_000;
 
@@ -90,20 +90,15 @@ function plan(fields: Fields, launchpad: Launchpad, settings: LaunchParams | nul
   return { tokenName: fields.name, supply, locked, vestingMs, price, sale, lockStart, lockEnd: lockStart + vestingMs };
 }
 
-type Result =
-  | { status: "idle" }
-  | { status: "working"; step: string }
-  | { status: "launched"; policyId: string; txHash: string }
-  | { status: "error"; message: string };
-
 export function Launch(props: {
   provider: LaunchpadProvider;
   launchpad: Launchpad;
   wallet: Wallet | null;
-  onWallet: (wallet: Wallet) => void;
+  onWallet: (wallet: Wallet | null) => void;
   onVerify: (policyId: string) => void;
 }) {
-  const { provider, launchpad, wallet } = props;
+  const { provider, launchpad } = props;
+  const wallet = usable(props.wallet);
   const { floors } = launchpad.deployment;
   const [settings, setSettings] = useState<LaunchParams | string | null>(null);
   const [fields, setFields] = useState<Fields>({
@@ -113,7 +108,9 @@ export function Launch(props: {
     days: String(Math.ceil(floors.minVestingMs / DAY_MS)),
     price: "",
   });
-  const [result, setResult] = useState<Result>({ status: "idle" });
+  // The policy id of the launch being built, shown once it is submitted.
+  const [policyId, setPolicyId] = useState<string | null>(null);
+  const tx = useTx();
 
   // The fees and the pause flag live in the launchpad's Settings UTxO.
   useEffect(() => {
@@ -136,8 +133,8 @@ export function Launch(props: {
   async function launch(event: FormEvent) {
     event.preventDefault();
     if (wallet === null || typeof checked === "string") return;
-    try {
-      setResult({ status: "working", step: "Building the transaction…" });
+    setPolicyId(null);
+    await tx.prepare(`the launch of ${checked.tokenName}`, async () => {
       const launchpadTx = new LaunchpadTx({
         provider,
         network: launchpad.network,
@@ -147,7 +144,7 @@ export function Launch(props: {
         saleHash: launchpad.deployment.saleHash,
         chain: provider,
       });
-      const { built, policyId } = await launchpadTx.launch({
+      const launched = await launchpadTx.launch({
         tokenName: checked.tokenName,
         supply: checked.supply,
         locked: checked.locked,
@@ -155,14 +152,9 @@ export function Launch(props: {
         price: checked.price,
         beneficiary: { kind: "key", hash: wallet.keyHash },
       });
-      setResult({ status: "working", step: "Waiting for your wallet to sign…" });
-      await built.sign();
-      setResult({ status: "working", step: "Submitting…" });
-      await built.submit();
-      setResult({ status: "launched", policyId, txHash: built.txHash });
-    } catch (err) {
-      setResult({ status: "error", message: errorMessage(err) });
-    }
+      setPolicyId(launched.policyId);
+      return launched.built;
+    });
   }
 
   return (
@@ -181,7 +173,7 @@ export function Launch(props: {
           )}
         </p>
       )}
-      <WalletPicker launchpad={launchpad} wallet={wallet} onWallet={props.onWallet} />
+      <WalletPicker launchpad={launchpad} provider={provider} wallet={props.wallet} onWallet={props.onWallet} />
 
       <form onSubmit={launch} className="form">
         <label htmlFor="name">Token name</label>
@@ -202,7 +194,7 @@ export function Launch(props: {
         )}
         <button
           type="submit"
-          disabled={wallet === null || typeof checked === "string" || result.status === "working"}
+          disabled={wallet === null || typeof checked === "string" || tx.busy}
         >
           Launch token
         </button>
@@ -211,18 +203,25 @@ export function Launch(props: {
       <FloorsList floors={floors} />
 
       <div aria-live="polite">
-        {result.status === "working" && <p>{result.step}</p>}
-        {result.status === "error" && <p className="verdict bad">Not launched: {result.message}</p>}
-        {result.status === "launched" && (
+        <TxSteps tx={tx} failed="Not launched">
+          {loaded !== null && (
+            <p>
+              The launch also pays the launch fee of {ada(loaded.launchFee)} to the launchpad, and
+              the minimum ADA its lock and sale outputs must hold.
+            </p>
+          )}
+        </TxSteps>
+        {tx.state.status === "submitted" && policyId !== null && (
           <div className="verdict good">
             <p>
-              Submitted. It takes a minute or two to reach the chain.
+              Submitted, with a network fee of {ada(tx.state.fee)}. It takes a minute or two to
+              reach the chain.
               <br />
-              Policy id: <code>{result.policyId}</code>
+              Policy id: <code>{policyId}</code>
               <br />
-              Transaction: <code>{result.txHash}</code>
+              Transaction: <code>{tx.state.txHash}</code>
             </p>
-            <button type="button" onClick={() => props.onVerify(result.policyId)}>
+            <button type="button" onClick={() => props.onVerify(policyId)}>
               Verify this token
             </button>
           </div>

@@ -1,17 +1,28 @@
-import { type FormEvent, type ReactNode, useState } from "react";
+import { type FormEvent, type ReactNode, useRef, useState } from "react";
+import type { UTxO } from "@meshsdk/core";
 import {
   type LaunchpadProvider,
   type LaunchReport,
   Launchpad as LaunchpadTx,
+  type PurchaseQuote,
   type SaleReport,
-  saleFee,
   verifyLaunch,
 } from "rugproof-off-chain";
 
-import { errorMessage, WalletPicker } from "./common";
+import {
+  errorMessage,
+  nextRelease,
+  PolicyIdInput,
+  TxSteps,
+  useChainWait,
+  useTx,
+  WaitNote,
+  WalletPicker,
+} from "./common";
 import type { Launchpad } from "./config";
 import { ada, amount, date, duration, parseUnits, percent, tokenName } from "./format";
-import type { Wallet } from "./wallet";
+import { quote, type QuoteInput, quoteInput, smallestPlainFee, smallestPlainLock } from "./quote";
+import { usable, type Wallet } from "./wallet";
 
 type Lookup =
   | { status: "idle" }
@@ -20,52 +31,88 @@ type Lookup =
       status: "found";
       report: Extract<LaunchReport, { launched: true }>;
       sale: SaleReport;
+      /** What the quote needs from the chain, or why it could not be read. */
+      quote: QuoteInput | string;
     }
   | { status: "none"; message: string };
 
-type Bought =
-  | { status: "idle" }
-  | { status: "working"; step: string }
-  | { status: "bought"; txHash: string; amount: bigint }
-  | { status: "error"; message: string };
+/** A UTxO's reference, to tell whether the sale has moved on. */
+const refOf = (utxo: UTxO | null) =>
+  utxo === null ? null : `${utxo.input.txHash}#${utxo.input.outputIndex}`;
 
 export function Buy(props: {
   provider: LaunchpadProvider;
   launchpad: Launchpad;
   wallet: Wallet | null;
-  onWallet: (wallet: Wallet) => void;
+  onWallet: (wallet: Wallet | null) => void;
   policyId: string;
   onPolicyId: (policyId: string) => void;
 }) {
-  const { provider, launchpad, wallet } = props;
+  const { provider, launchpad } = props;
+  const wallet = usable(props.wallet);
   const [lookup, setLookup] = useState<Lookup>({ status: "idle" });
   const [units, setUnits] = useState("");
-  const [bought, setBought] = useState<Bought>({ status: "idle" });
+  // The purchase being built: what it buys, the sale UTxO it spends, what it pays.
+  const pending = useRef<{ amount: bigint; spent: string | null; quote: PurchaseQuote } | null>(null);
+  const [bought, setBought] = useState<{ amount: bigint; quote: PurchaseQuote } | null>(null);
+  const chainWait = useChainWait<Lookup>();
+  const tx = useTx(() => {
+    const purchase = pending.current;
+    if (purchase === null || lookup.status !== "found") return;
+    setBought({ amount: purchase.amount, quote: purchase.quote });
+    const policyId = lookup.report.policyId;
+    // Read the sale again until it shows the purchase: its UTxO has moved on.
+    void chainWait.start(
+      () => load(policyId),
+      (l) => l.status === "found" && refOf(l.sale.utxo) !== purchase.spent,
+      setLookup,
+    );
+  });
+
+  /** The token's report and sale, then (one request later) the protocol parameters for the quote. */
+  async function load(policyId: string): Promise<Lookup> {
+    // The verifier checks the token is a launch of this launchpad and
+    // follows its sale from the launch, so a copy is never offered.
+    const report = await verifyLaunch(provider, launchpad.deployment, policyId);
+    if (!report.launched) {
+      return {
+        status: "none",
+        message:
+          report.reason === "not-found"
+            ? `No token has been created under this policy id on ${launchpad.network}.`
+            : "This token was not launched through rugproof: there is no rugproof sale to buy from.",
+      };
+    }
+    if (report.sale === null) {
+      return { status: "none", message: "This token has no public sale: its team locked the whole supply." };
+    }
+    let input: QuoteInput | string;
+    try {
+      const params = await provider.fetchProtocolParameters(Number.NaN); // NaN: the latest epoch
+      input = quoteInput(report, report.sale, params.coinsPerUtxoSize);
+    } catch (err) {
+      input = `Could not read the network's parameters for an exact quote (${errorMessage(err)}); the exact amounts are shown before you sign.`;
+    }
+    return { status: "found", report, sale: report.sale, quote: input };
+  }
 
   async function find(event?: FormEvent) {
     event?.preventDefault();
+    chainWait.stop();
+    if (!tx.busy) tx.reset();
+    setBought(null);
     setLookup({ status: "finding" });
     try {
-      // The verifier checks the token is a launch of this launchpad and
-      // follows its sale from the launch, so a copy is never offered.
-      const report = await verifyLaunch(
-        provider,
-        launchpad.deployment,
-        props.policyId.trim().toLowerCase(),
-      );
-      if (!report.launched) {
-        setLookup({
-          status: "none",
-          message:
-            report.reason === "not-found"
-              ? `No token has been created under this policy id on ${launchpad.network}.`
-              : "This token was not launched through rugproof: there is no rugproof sale to buy from.",
-        });
-      } else if (report.sale === null) {
-        setLookup({ status: "none", message: "This token has no public sale: its team locked the whole supply." });
-      } else {
-        setLookup({ status: "found", report, sale: report.sale });
-      }
+      setLookup(await load(props.policyId.trim().toLowerCase()));
+    } catch (err) {
+      setLookup({ status: "none", message: `Could not look it up: ${errorMessage(err)}` });
+    }
+  }
+
+  async function refresh() {
+    if (lookup.status !== "found") return;
+    try {
+      setLookup(await load(lookup.report.policyId));
     } catch (err) {
       setLookup({ status: "none", message: `Could not look it up: ${errorMessage(err)}` });
     }
@@ -73,8 +120,10 @@ export function Buy(props: {
 
   async function buy(amountToBuy: bigint) {
     if (wallet === null || lookup.status !== "found") return;
-    try {
-      setBought({ status: "working", step: "Building the transaction…" });
+    setBought(null);
+    chainWait.stop();
+    const name = tokenName(lookup.report.assetName);
+    await tx.prepare(`the purchase of ${amount(amountToBuy)} ${name}`, async () => {
       const launchpadTx = new LaunchpadTx({
         provider,
         network: launchpad.network,
@@ -86,15 +135,10 @@ export function Buy(props: {
       });
       // Finds the live sale again (it may have moved on since the lookup)
       // and refuses what the ramp has not released at the chain's time.
-      const { built } = await launchpadTx.buy(lookup.report.policyId, amountToBuy);
-      setBought({ status: "working", step: "Waiting for your wallet to sign…" });
-      await built.sign();
-      setBought({ status: "working", step: "Submitting…" });
-      await built.submit();
-      setBought({ status: "bought", txHash: built.txHash, amount: amountToBuy });
-    } catch (err) {
-      setBought({ status: "error", message: errorMessage(err) });
-    }
+      const { built, quote: paid, sale } = await launchpadTx.buy(lookup.report.policyId, amountToBuy);
+      pending.current = { amount: amountToBuy, spent: refOf(sale.utxo), quote: paid };
+      return built;
+    });
   }
 
   return (
@@ -106,15 +150,7 @@ export function Buy(props: {
       </p>
       <form onSubmit={find} className="row">
         <label htmlFor="buy-policy-id">Policy id</label>
-        <input
-          id="buy-policy-id"
-          value={props.policyId}
-          onChange={(e) => props.onPolicyId(e.target.value)}
-          placeholder="56 characters, 0-9 and a-f"
-          spellCheck={false}
-          autoComplete="off"
-          required
-        />
+        <PolicyIdInput id="buy-policy-id" value={props.policyId} onChange={props.onPolicyId} />
         <button type="submit" disabled={lookup.status === "finding"}>
           {lookup.status === "finding" ? "Looking…" : "Find the sale"}
         </button>
@@ -127,16 +163,41 @@ export function Buy(props: {
           <SaleOffer
             report={lookup.report}
             sale={lookup.sale}
+            quoteInput={lookup.quote}
             units={units}
             onUnits={setUnits}
             wallet={wallet}
             walletPicker={
-              <WalletPicker launchpad={launchpad} wallet={wallet} onWallet={props.onWallet} />
+              <WalletPicker
+                launchpad={launchpad}
+                provider={provider}
+                wallet={props.wallet}
+                onWallet={props.onWallet}
+              />
             }
-            bought={bought}
+            tx={tx}
+            builtQuote={pending.current?.quote ?? null}
+            waiting={chainWait.pending}
             onBuy={buy}
-            onRefresh={() => void find()}
+            onRefresh={() => void refresh()}
           />
+        )}
+        {bought !== null && lookup.status === "found" && (
+          <>
+            <p className="verdict good" data-state="bought">
+              Submitted: {amount(bought.amount)} {tokenName(lookup.report.assetName)}, paying{" "}
+              {ada(bought.quote.proceeds)} locked for the team and {ada(bought.quote.fee)} to the
+              launchpad
+              {tx.state.status === "submitted" && `, plus a network fee of ${ada(tx.state.fee)}`}.
+              They reach your wallet in a minute or two. Transaction:{" "}
+              <code>{tx.state.status === "submitted" ? tx.state.txHash : ""}</code>
+            </p>
+            <WaitNote
+              wait={chainWait.wait}
+              onRefresh={() => void chainWait.refresh()}
+              seen="The chain shows your purchase: the sale's numbers above are up to date."
+            />
+          </>
         )}
       </div>
     </section>
@@ -146,18 +207,27 @@ export function Buy(props: {
 function SaleOffer(props: {
   report: Extract<LaunchReport, { launched: true }>;
   sale: SaleReport;
+  quoteInput: QuoteInput | string;
   units: string;
   onUnits: (units: string) => void;
   wallet: Wallet | null;
   walletPicker: ReactNode;
-  bought: Bought;
+  tx: ReturnType<typeof useTx>;
+  /** What the built purchase pays, while it is reviewed. */
+  builtQuote: PurchaseQuote | null;
+  /** A purchase was submitted and the chain does not show it yet. */
+  waiting: boolean;
   onBuy: (amount: bigint) => void;
   onRefresh: () => void;
 }) {
-  const { sale, report } = props;
+  const { sale, report, tx } = props;
   const name = tokenName(report.assetName);
   const now = report.now;
   const buyable = sale.buyableNow ?? 0n;
+  const isTeam =
+    props.wallet !== null &&
+    sale.beneficiary.kind === "key" &&
+    sale.beneficiary.hash === props.wallet.keyHash;
 
   let state: ReactNode = null;
   if (sale.status === "ended") {
@@ -175,7 +245,10 @@ function SaleOffer(props: {
     state = (
       <p className="verdict warn">
         Nothing is released for sale right now: everything released so far is sold.
-        {sale.nextUnitAt !== null && ` More is released from ${date(sale.nextUnitAt)}.`}
+        {sale.nextUnitAt !== null &&
+          (sale.nextUnitAt > Date.now()
+            ? ` More is released from ${date(sale.nextUnitAt)}.`
+            : " More has been released since: refresh to see it.")}
       </p>
     );
   }
@@ -189,8 +262,7 @@ function SaleOffer(props: {
         : wanted > buyable
           ? `At most ${amount(buyable)} can be bought in one purchase right now.`
           : null;
-  const cost = wanted !== null && amountError === null ? wanted * sale.price : null;
-  const fee = cost === null ? null : saleFee(cost, sale.feeBps);
+  const valid = wanted !== null && amountError === null ? wanted : null;
 
   return (
     <>
@@ -219,7 +291,7 @@ function SaleOffer(props: {
           {percent(sale.maxBuyBps)} of the sale, per purchase)
         </dd>
         <dt>Next release</dt>
-        <dd>{sale.nextUnitAt === null ? "Everything is released" : date(sale.nextUnitAt)}</dd>
+        <dd>{nextRelease(sale, Date.now(), date)}</dd>
       </dl>
       <p className="note">
         As of {date(now)} on chain.{" "}
@@ -236,7 +308,7 @@ function SaleOffer(props: {
             className="form"
             onSubmit={(e) => {
               e.preventDefault();
-              if (wanted !== null && amountError === null) props.onBuy(wanted);
+              if (valid !== null) props.onBuy(valid);
             }}
           >
             <label htmlFor="buy-amount">How many {name}</label>
@@ -252,51 +324,134 @@ function SaleOffer(props: {
               disabled={buyable === 0n}
             />
             {amountError !== null && <p className="verdict bad">{amountError}</p>}
-            {cost !== null && fee !== null && (
-              <dl className="facts">
-                <dt>Cost</dt>
-                <dd>{ada(cost)}</dd>
-                <dt>Sale fee</dt>
-                <dd>
-                  {ada(fee)} ({percent(sale.feeBps)}, to the launchpad)
-                </dd>
-                <dt>Total</dt>
-                <dd>
-                  {ada(cost + fee)}, plus the network fee. Small purchases lock and pay at least
-                  the minimum a Cardano output holds (about 1 ADA each).
-                </dd>
-                <dt>Where your ADA goes</dt>
-                <dd>
-                  Locked for the team, released to it gradually over{" "}
-                  {duration(sale.proceedsDuration)} from your purchase. The team cannot take it at
-                  once.
-                </dd>
-              </dl>
+            {valid !== null && (
+              <PurchaseQuoteView
+                amount={valid}
+                input={props.quoteInput}
+                sale={sale}
+                name={name}
+              />
+            )}
+            {isTeam && (
+              <p className="verdict warn" data-state="team-wallet">
+                This wallet is the team's. Buying from it is allowed, but it pays itself and shows
+                as a team purchase.
+              </p>
             )}
             <button
               type="submit"
               disabled={
                 props.wallet === null ||
-                wanted === null ||
-                amountError !== null ||
+                valid === null ||
                 buyable === 0n ||
-                props.bought.status === "working"
+                tx.busy ||
+                props.waiting
               }
             >
-              Buy
+              {props.waiting ? "Purchase submitted, waiting for the chain…" : "Buy"}
             </button>
           </form>
         </>
       )}
 
-      {props.bought.status === "working" && <p>{props.bought.step}</p>}
-      {props.bought.status === "error" && <p className="verdict bad">Not bought: {props.bought.message}</p>}
-      {props.bought.status === "bought" && (
-        <p className="verdict good">
-          Submitted: {amount(props.bought.amount)} {name}. They reach your wallet in a minute or two.
-          Transaction: <code>{props.bought.txHash}</code>
+      <TxSteps tx={tx} failed="Not bought">
+        {tx.state.status === "review" && props.builtQuote !== null && (
+          <BuiltQuote paid={props.builtQuote} fee={tx.state.built.fee} isTeam={isTeam} />
+        )}
+      </TxSteps>
+    </>
+  );
+}
+
+/** In the review: what the built transaction pays, and the team-wallet reminder. */
+function BuiltQuote({ paid, fee, isTeam }: { paid: PurchaseQuote; fee: bigint; isTeam: boolean }) {
+  return (
+    <>
+      <p>
+        This transaction locks {ada(paid.proceeds)} for the team and pays {ada(paid.fee)} to the
+        launchpad: {ada(paid.proceeds + paid.fee + fee)} leave your wallet in all, network fee
+        included.
+      </p>
+      {isTeam && (
+        <p>
+          <strong>
+            This wallet is the team's. Buying from it is allowed, but it pays itself and shows as a
+            team purchase.
+          </strong>
         </p>
       )}
+    </>
+  );
+}
+
+/**
+ * What a purchase of `amount` pays, exactly as the transaction will (the
+ * builder's own helpers), and why it is more than the price for small
+ * purchases.
+ */
+function PurchaseQuoteView(props: {
+  amount: bigint;
+  input: QuoteInput | string;
+  sale: SaleReport;
+  name: string;
+}) {
+  const { sale, name, input } = props;
+  if (typeof input === "string") return <p className="note">{input}</p>;
+  const q = quote(input, props.amount);
+  const lockRaised = q.proceeds > q.cost;
+  const feeRaised = q.fee > q.rateFee;
+  const cap = sale.maxPerPurchase;
+  let why: ReactNode = null;
+  if (lockRaised || feeRaised) {
+    const plainLock = smallestPlainLock(input);
+    const plainFee = smallestPlainFee(input);
+    why = (
+      <p className="note" data-state="min-ada">
+        Why more than the price: every Cardano output must hold a minimum amount of ADA, so{" "}
+        {lockRaised && feeRaised
+          ? "both the ADA locked for the team and the fee are raised to it"
+          : lockRaised
+            ? "the ADA locked for the team is raised to it"
+            : "the fee is raised to it"}
+        .{" "}
+        {lockRaised &&
+          (plainLock <= cap
+            ? `From ${amount(plainLock)} ${name} in one purchase, the ADA locked for the team is exactly the price.`
+            : `The ADA locked for the team would be exactly the price only from ${amount(plainLock)} ${name}, more than one purchase may take (${amount(cap)}).`)}{" "}
+        {feeRaised &&
+          (plainFee <= cap
+            ? `From ${amount(plainFee)} ${name} in one purchase, the fee is exactly ${percent(sale.feeBps)}.`
+            : `The fee would be exactly ${percent(sale.feeBps)} only from ${amount(plainFee)} ${name}, more than one purchase may take (${amount(cap)}), so every purchase pays a fee of at least ${ada(quote(input, 1n).fee)}.`)}
+      </p>
+    );
+  }
+  return (
+    <>
+      <dl className="facts" data-state="quote">
+        <dt>Price</dt>
+        <dd>
+          {ada(q.cost)} ({amount(props.amount)} × {ada(sale.price)})
+        </dd>
+        <dt>Locked for the team</dt>
+        <dd>
+          {ada(q.proceeds)}
+          {lockRaised && ` (the price, raised to the minimum ADA an output holds)`}. Released to the
+          team gradually over {duration(sale.proceedsDuration)} from your purchase; it cannot take it
+          at once.
+        </dd>
+        <dt>Sale fee</dt>
+        <dd>
+          {ada(q.fee)} to the launchpad
+          {feeRaised
+            ? ` (${percent(sale.feeBps)} would be ${ada(q.rateFee)}, raised to the minimum ADA an output holds)`
+            : ` (${percent(sale.feeBps)} of the price)`}
+        </dd>
+        <dt>Total</dt>
+        <dd>
+          {ada(q.proceeds + q.fee)}, plus the network fee, shown before you sign
+        </dd>
+      </dl>
+      {why}
     </>
   );
 }
