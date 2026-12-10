@@ -12,13 +12,20 @@ import {
 } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
-import { hasBundledBlueprint, type LaunchpadDeployment, launchPolicy } from "./contract.js";
+import {
+  hasBundledBlueprint,
+  type LaunchpadDeployment,
+  launchPolicy,
+  saleValidator,
+} from "./contract.js";
 import { settingsRefFor } from "./settings.js";
 import { type ChainReader, verifyLaunch } from "./verify.js";
 
 // The verifier reads the chain through a Blockfrost-compatible API. These
 // tests serve it a made-up launch: a fake that answers the Blockfrost paths
 // the verifier asks for, and fails on any other, as an indexer answers 404.
+
+const bundled = hasBundledBlueprint();
 
 const DEPLOYMENT: LaunchpadDeployment = {
   settings: {
@@ -27,6 +34,7 @@ const DEPLOYMENT: LaunchpadDeployment = {
     applyDelay: 0,
   },
   floors: { minLockedBps: 2_000, minVestingMs: 600_000 },
+  saleHash: bundled ? saleValidator().hash : "",
 };
 const SETTINGS = settingsRefFor(DEPLOYMENT.settings, 0);
 
@@ -40,8 +48,6 @@ const VESTING = vestingScriptAddress(0);
 const NAME = stringToHex("RUG");
 const START = 1_800_000_000_000;
 const END = START + 600_000;
-
-const bundled = hasBundledBlueprint();
 
 type Output = { address: string; amount: { unit: string; quantity: string }[]; inline_datum: string | null };
 
@@ -206,6 +212,16 @@ describe.runIf(bundled)("verifyLaunch", () => {
   it("gives a negative report for a launch policy of different floors", async () => {
     const floors = { minLockedBps: 1_000, minVestingMs: 600_000 };
     const { policyId } = launchPolicy(SETTINGS, floors, SEED);
+    const { chain } = fakeChain(policyId, [SEED]);
+
+    expect(await verifyLaunch(chain, DEPLOYMENT, policyId)).toMatchObject({
+      launched: false,
+      reason: "not-launch",
+    });
+  });
+
+  it("gives a negative report for a launch policy bound to another sale validator", async () => {
+    const { policyId } = launchPolicy(SETTINGS, DEPLOYMENT.floors, SEED, "ef".repeat(28));
     const { chain } = fakeChain(policyId, [SEED]);
 
     expect(await verifyLaunch(chain, DEPLOYMENT, policyId)).toMatchObject({

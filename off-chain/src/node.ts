@@ -10,6 +10,7 @@ import {
 } from "@meshsdk/core";
 
 import { Launchpad, type LaunchpadDeployment } from "./contract.js";
+import type { ChainReader } from "./core.js";
 import { chainTime, ProtocolSettings } from "./settings.js";
 
 // Node-only helpers: reading configuration from the environment, persisting the
@@ -164,9 +165,22 @@ export async function resolveNetwork(
  */
 export const DEPLOYMENT_FILE = "launchpad.json";
 
+/**
+ * The launchpad deployment saved at `path`, or null when there is none.
+ * Throws for a record written before the public sale (no `saleHash`): its
+ * Settings layout and launch policy are not this build's, so redeploy with
+ * `settings-init`.
+ */
 export function loadDeployment(path = DEPLOYMENT_FILE): LaunchpadDeployment | null {
   if (!existsSync(path)) return null;
-  return JSON.parse(readFileSync(path, "utf-8")) as LaunchpadDeployment;
+  const deployment = JSON.parse(readFileSync(path, "utf-8")) as Partial<LaunchpadDeployment>;
+  if (typeof deployment.saleHash !== "string") {
+    throw new Error(
+      `${path} predates the public sale (it has no saleHash). ` +
+        "Deploy a new launchpad with `settings-init`.",
+    );
+  }
+  return deployment as LaunchpadDeployment;
 }
 
 export function saveDeployment(
@@ -200,6 +214,24 @@ export async function createWalletFromEnv(env: ChainEnv): Promise<{
 }
 
 /**
+ * The chain as the verifier and the sale finder read it. A Yaci devnet's
+ * indexer (Yaci Store) serves every Blockfrost path they read except
+ * `assets/policy/{policy_id}`; that one is answered from the indexer's own
+ * `assets/policy/{policy_id}/history`. Any other provider is used as is.
+ */
+export function chainReader(provider: ChainProvider): ChainReader {
+  if (!(provider instanceof YaciProvider)) return provider;
+  return {
+    fetchAddressUTxOs: (address, asset) => provider.fetchAddressUTxOs(address, asset),
+    get: async (path: string) => {
+      if (!/^assets\/policy\/[0-9a-f]{56}$/.test(path)) return provider.get(path);
+      const history: { unit: string }[] = await provider.get(`${path}/history`);
+      return [...new Set(history.map((h) => h.unit))].map((asset) => ({ asset }));
+    },
+  };
+}
+
+/**
  * Wire up the provider, the wallet, the Settings instance in `deployment`, and
  * a Launchpad bound to it. Backend convenience; a frontend constructs
  * ProtocolSettings / Launchpad directly with its own wallet.
@@ -212,6 +244,7 @@ export async function createLaunchpadFromEnv(options: {
   settings: ProtocolSettings;
   wallet: MeshWallet;
   provider: ChainProvider;
+  chain: ChainReader;
 }> {
   const { env, deployment } = options;
   const { wallet, provider } = await createWalletFromEnv(env);
@@ -223,15 +256,18 @@ export async function createLaunchpadFromEnv(options: {
     network,
     deployment: deployment.settings,
   });
+  const chain = chainReader(provider);
   const launchpad = new Launchpad({
     provider,
     network,
     wallet,
     settings: settings.ref,
     floors: deployment.floors,
+    saleHash: deployment.saleHash,
+    chain,
   });
 
-  return { launchpad, settings, wallet, provider };
+  return { launchpad, settings, wallet, provider, chain };
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));

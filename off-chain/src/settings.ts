@@ -29,14 +29,16 @@ import {
   settingsTypedScript,
 } from "@contracts-library/meshjs";
 
+import { constrIndex, type PlutusJson } from "./core.js";
+
 // Version note: @contracts-library/meshjs (package.json) ships the Settings
 // validator that the on-chain code reads through contracts-library-aiken
 // (../on-chain/aiken.toml). Bump the two together.
 //
 // The launchpad's Settings instance, driven through @contracts-library/meshjs
 // (beta). It holds `LaunchSettings { params: LaunchParams }` (see
-// ../on-chain/lib/launch_settings.ak): the pause flag, the launch fee and the
-// treasury the fee goes to. The `launch` policy reads it as a reference input.
+// ../on-chain/lib/launch_settings.ak): the pause flag, the launch fee, the
+// treasury the fees go to, and the fee on every purchase from a public sale. The `launch` policy reads it as a reference input.
 // Changing it takes two transactions: `propose` writes the new value as
 // pending, and `apply` makes it current once `applyDelay` ms have passed since
 // the proposal's validity window closed. The library gives each transaction as
@@ -105,9 +107,24 @@ export type LaunchParams = {
   paused: boolean;
   /** Lovelace every launch pays to `treasury`. */
   launchFee: bigint;
-  /** Bech32 address the launch fee goes to. */
+  /** Bech32 address the launch fee and the sale fees go to. */
   treasury: string;
+  /**
+   * Fee on every purchase from a public sale, in basis points of its cost.
+   * Copied into each sale's datum at launch, so a change only affects later
+   * launches.
+   */
+  saleFeeBps: number;
 };
+
+/** Throws unless `saleFeeBps` is a whole number of basis points in `[0, 10_000]`. */
+export function assertValidSaleFee(saleFeeBps: number): void {
+  if (!(Number.isSafeInteger(saleFeeBps) && saleFeeBps >= 0 && saleFeeBps <= 10_000)) {
+    throw new Error(
+      `Invalid sale fee: need a whole number of basis points from 0 to 10000, got ${saleFeeBps}`,
+    );
+  }
+}
 
 /** The current value and any pending proposal. */
 export type SettingsState = {
@@ -162,8 +179,8 @@ export async function findSettingsUtxo(
 
 /**
  * `LaunchSettings { params: LaunchParams { pause_protocol, launch_fee,
- * treasury } }` as Plutus data: `Constr 0 [Constr 0 [Bool, Int, Address]]`,
- * where `False` is `Constr 0 []` and `True` is `Constr 1 []`.
+ * treasury, sale_fee_bps } }` as Plutus data: `Constr 0 [Constr 0 [Bool, Int,
+ * Address, Int]]`, where `False` is `Constr 0 []` and `True` is `Constr 1 []`.
  */
 export function launchSettingsData(params: LaunchParams): Data {
   return mConStr0([
@@ -171,42 +188,36 @@ export function launchSettingsData(params: LaunchParams): Data {
       params.paused ? mConStr1([]) : mConStr0([]),
       params.launchFee,
       addressToData(params.treasury),
+      params.saleFeeBps,
     ]),
   ]);
 }
 
-type PlutusJson = {
-  constructor?: number | bigint;
-  fields?: PlutusJson[];
-  int?: number | bigint;
-};
-
-/**
- * A Plutus constructor index, or null for any other value. Every JS object
- * inherits a `constructor` property, so check its type, not its presence.
- */
-function constrIndex(value: PlutusJson | undefined): number | null {
-  const index = value?.constructor;
-  return typeof index === "number" || typeof index === "bigint" ? Number(index) : null;
-}
-
 function decodeLaunchParams(value: PlutusJson | undefined, networkId: number): LaunchParams {
   const params = value?.fields?.[0];
-  const [flag, fee, treasury] = params?.fields ?? [];
+  const fields = params?.fields ?? [];
+  const [flag, fee, treasury, saleFee] = fields;
   const paused = constrIndex(flag);
   if (
     constrIndex(value) !== 0 ||
     constrIndex(params) !== 0 ||
+    fields.length !== 4 ||
     (paused !== 0 && paused !== 1) ||
     fee?.int === undefined ||
-    constrIndex(treasury) !== 0
+    constrIndex(treasury) !== 0 ||
+    saleFee?.int === undefined
   ) {
     throw new Error("Settings value is not a LaunchSettings record");
+  }
+  const saleFeeBps = BigInt(saleFee.int);
+  if (saleFeeBps > BigInt(Number.MAX_SAFE_INTEGER) || saleFeeBps < -BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Settings value is not a LaunchSettings record: sale fee out of range");
   }
   return {
     paused: paused === 1,
     launchFee: BigInt(fee.int),
     treasury: serializeAddressObj(treasury as never, networkId),
+    saleFeeBps: Number(saleFeeBps),
   };
 }
 
@@ -271,13 +282,19 @@ export type SettingsInput = {
 /**
  * Build the transaction that launches a new Settings instance owned by the
  * wallet's key: it spends a wallet UTxO as the one-shot seed, mints the settings
- * NFT and locks it with the launch fee, the treasury and `pause_protocol =
- * false`. Returns the built, UNSIGNED transaction (`await built.sign()` then
+ * NFT and locks it with the launch fee, the treasury, the sale fee and
+ * `pause_protocol = false`. Throws for a sale fee `assertValidSaleFee` refuses. Returns the built, UNSIGNED transaction (`await built.sign()` then
  * `await built.submit()`) and the deployment to persist once it is submitted.
  */
 export async function launchSettings(
-  input: SettingsInput & { launchFee: bigint; treasury: string; applyDelay?: number },
+  input: SettingsInput & {
+    launchFee: bigint;
+    treasury: string;
+    saleFeeBps: number;
+    applyDelay?: number;
+  },
 ): Promise<{ built: BuiltTx; deployment: SettingsDeployment }> {
+  assertValidSaleFee(input.saleFeeBps);
   const builder = new TxBuilder({ network: input.network, provider: input.provider });
   const { utxos, changeAddress } = await builder.readPayer(input.wallet);
   const seed = utxos[0];
@@ -298,6 +315,7 @@ export async function launchSettings(
         paused: false,
         launchFee: input.launchFee,
         treasury: input.treasury,
+        saleFeeBps: input.saleFeeBps,
       }),
       next: null,
       nextApply: null,

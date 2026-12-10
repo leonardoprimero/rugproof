@@ -26,8 +26,10 @@ import {
   type LaunchInput,
   launchPolicy,
   launchTokenParts,
+  saleValidator,
   VESTING_HASH,
 } from "./contract.js";
+import { decodeSaleDatum, saleAddress } from "./sale.js";
 import { type LaunchParams, launchSettingsData, settingsRefFor } from "./settings.js";
 
 // The blueprint is bundled before tests run (the npm "pretest" hook calls
@@ -63,8 +65,16 @@ function utxo(outputIndex: number, address: string, amount: UTxO["output"]["amou
   return { input: { txHash: TX_HASH, outputIndex }, output: { address, amount } };
 }
 
+/** The sale fee the Settings UTxO holds: 1%. */
+const SALE_FEE_BPS = 100;
+
 function settingsUtxo(paused: boolean): UTxO {
-  const value: LaunchParams = { paused, launchFee: 5_000_000n, treasury: TREASURY };
+  const value: LaunchParams = {
+    paused,
+    launchFee: 5_000_000n,
+    treasury: TREASURY,
+    saleFeeBps: SALE_FEE_BPS,
+  };
   const u = utxo(9, SETTINGS.address, [
     { unit: "lovelace", quantity: "2000000" },
     { unit: SETTINGS.policyId + SETTINGS.tokenName, quantity: "1" },
@@ -76,13 +86,17 @@ function settingsUtxo(paused: boolean): UTxO {
   return u;
 }
 
-/** A launch at the floors: 20% of the supply locked for exactly the minimum duration. */
+/**
+ * A launch at the floors: 20% of the supply locked for exactly the minimum
+ * duration, the other 80% on sale at 1,500 lovelace per unit.
+ */
 const AT_FLOORS: LaunchInput = {
   tokenName: "RUG",
   supply: 1_000_000n,
   locked: 200_000n,
   vestingMs: 600_000,
   beneficiary: { kind: "key", hash: LAUNCHER_KEY },
+  price: 1_500n,
 };
 
 /** The CBOR of an output's inline datum. */
@@ -92,7 +106,12 @@ function inlineDatum(datum: BuiltOutput["datum"]): string {
 }
 
 /** Build a launch offline; the local evaluator runs the launch policy. */
-async function buildLaunch(input: LaunchInput, paused = false, floors = FLOORS) {
+async function buildLaunch(
+  input: LaunchInput,
+  paused = false,
+  floors = FLOORS,
+  saleFeeBps = SALE_FEE_BPS,
+) {
   const builder = new TxBuilder({
     network: "preview",
     params: DEFAULT_PROTOCOL_PARAMETERS,
@@ -112,6 +131,7 @@ async function buildLaunch(input: LaunchInput, paused = false, floors = FLOORS) 
     settingsUtxo: settingsUtxo(paused),
     launchFee: 5_000_000n,
     treasury: TREASURY,
+    saleFeeBps,
     validUntil: VALID_UNTIL,
     networkId: 0,
   });
@@ -132,6 +152,8 @@ describe("Launch policy parameters", () => {
 
   it.runIf(bundled)("binds the policy id to every parameter", () => {
     const base = launchPolicy(SETTINGS, FLOORS, SEED).policyId;
+    // The sale hash defaults to this build's sale validator.
+    expect(launchPolicy(SETTINGS, FLOORS, SEED, saleValidator().hash).policyId).toBe(base);
     expect(base).toMatch(/^[0-9a-f]{56}$/);
     expect(launchPolicy(SETTINGS, FLOORS, SEED).policyId).toBe(base);
 
@@ -142,6 +164,7 @@ describe("Launch policy parameters", () => {
       launchPolicy(SETTINGS, { ...FLOORS, minVestingMs: 599_999 }, SEED),
       launchPolicy(SETTINGS, FLOORS, { ...SEED, outputIndex: 1 }),
       launchPolicy(SETTINGS, FLOORS, { ...SEED, txHash: "01".repeat(32) }),
+      launchPolicy(SETTINGS, FLOORS, SEED, "11".repeat(28)),
     ].map((p) => p.policyId);
     expect(new Set([base, ...variants]).size).toBe(variants.length + 1);
   });
@@ -185,6 +208,48 @@ describe.runIf(bundled)("Launch transaction (offline evaluation)", () => {
     expect(inlineDatum(fee?.datum)).toBe(`581c${policyId}`);
   });
 
+  it("puts the rest of the supply on sale, for the lock's beneficiary, on the lock's schedule", async () => {
+    const { built, policyId } = await buildLaunch(AT_FLOORS);
+    const unit = policyId + stringToHex("RUG");
+
+    const sale = built.outputs.find((o) => o.address === saleAddress(0));
+    expect(sale, "a sale output at the sale script").toBeDefined();
+    // Exactly the rest of the supply, and nothing but ada besides.
+    expect(Object.keys(sale!.value).sort()).toEqual([unit, "lovelace"].sort());
+    expect(sale!.value[unit]).toBe(800_000n);
+    expect(decodeSaleDatum(inlineDatum(sale!.datum), 0)).toEqual({
+      policyId,
+      assetName: stringToHex("RUG"),
+      price: 1_500n,
+      beneficiary: AT_FLOORS.beneficiary,
+      proceedsStart: VALID_UNTIL,
+      proceedsEnd: VALID_UNTIL + 600_000,
+      feeBps: SALE_FEE_BPS,
+      treasury: TREASURY,
+    });
+
+    // No token reaches anyone else: the lock and the sale hold the supply.
+    const holders = built.outputs.filter((o) => (o.value[unit] ?? 0n) > 0n);
+    expect(holders.map((o) => o.value[unit])).toEqual(
+      expect.arrayContaining([200_000n, 800_000n]),
+    );
+    expect(holders).toHaveLength(2);
+  });
+
+  it("is rejected by the policy when the sale's fee is not the Settings' fee", async () => {
+    await expect(buildLaunch(AT_FLOORS, false, FLOORS, SALE_FEE_BPS - 1)).rejects.toMatchObject({
+      code: "EVALUATION_FAILED",
+    });
+  });
+
+  it.each([0n, -1n])("refuses a sale at a price of %s", async (price) => {
+    await expect(buildLaunch({ ...AT_FLOORS, price })).rejects.toThrow(/positive price/);
+  });
+
+  it.each([0n, 1_000_001n])("refuses a lock of %s units", async (locked) => {
+    await expect(buildLaunch({ ...AT_FLOORS, locked })).rejects.toThrow(/Lock between/);
+  });
+
   it("is rejected by the policy when the lock is below the floor", async () => {
     await expect(buildLaunch({ ...AT_FLOORS, locked: 199_999n })).rejects.toMatchObject({
       code: "EVALUATION_FAILED",
@@ -213,19 +278,21 @@ describe.runIf(bundled)("Launch transaction (offline evaluation)", () => {
         settingsUtxo: settingsUtxo(false),
         launchFee: 5_000_000n,
         treasury: TREASURY,
+        saleFeeBps: SALE_FEE_BPS,
         validUntil: VALID_UNTIL,
         networkId: 0,
       }),
     ).toThrow(/floors/);
   });
 
-  it("accepts a launchpad that locks the whole supply", async () => {
+  it("accepts a launchpad that locks the whole supply, with no sale and any price", async () => {
     const { built } = await buildLaunch(
-      { ...AT_FLOORS, locked: AT_FLOORS.supply },
+      { ...AT_FLOORS, locked: AT_FLOORS.supply, price: 0n },
       false,
       { minLockedBps: 10_000, minVestingMs: 1 },
     );
     expect(built.redeemers).toHaveLength(1);
+    expect(built.outputs.find((o) => o.address === saleAddress(0))).toBeUndefined();
   });
 
   it("is rejected by the policy while the launchpad is paused", async () => {

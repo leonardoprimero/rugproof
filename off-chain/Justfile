@@ -32,12 +32,13 @@ dev: _install
 
 # Deploy the launchpad: launch its Settings instance (not paused), owned by
 # your wallet's key, with the <fee> in lovelace every launch pays to <treasury>
-# (a bech32 address), and save it with the floors to launchpad.json. Every token
-# launched through it locks at least <bps> basis points of its supply for at
-# least <vesting_ms>. <delay> is the minimum ms between proposing a Settings
-# change and applying it.
-settings-init fee treasury bps vesting_ms delay="0": _install
-    npx tsx src/cli.ts settings-init {{fee}} {{treasury}} {{bps}} {{vesting_ms}} {{delay}}
+# (a bech32 address) and the <sale_fee_bps> basis points of every purchase from
+# a public sale that also go there, and save it with the floors and the sale
+# validator's hash to launchpad.json. Every token launched through it locks at
+# least <bps> basis points of its supply for at least <vesting_ms>. <delay> is
+# the minimum ms between proposing a Settings change and applying it.
+settings-init fee treasury sale_fee_bps bps vesting_ms delay="0": _install
+    npx tsx src/cli.ts settings-init {{fee}} {{treasury}} {{sale_fee_bps}} {{bps}} {{vesting_ms}} {{delay}}
 
 # Pause the launchpad: propose pause_protocol = true, then apply it.
 pause: _install
@@ -48,17 +49,35 @@ unpause: _install
     npx tsx src/cli.ts unpause
 
 # Launch a token: mint <supply> of <name>, lock <locked> of it in vesting for
-# <vesting_ms> with your wallet as the beneficiary, and pay the launch fee. The
-# launch policy rejects it below the floors or while paused. Submits to the
+# <vesting_ms> with your wallet as the beneficiary, put the rest on sale at
+# <price> lovelace per unit (its proceeds vest for you on the same schedule),
+# and pay the launch fee. The launch policy rejects it below the floors or
+# while paused. Submits to the
 # local devnet if one is running (INDEXER_URL in ../.env), else to Demeter
 # (needs DEMETER_API_KEY). Needs MNEMONIC either way — see .env.example.
-launch name supply locked vesting_ms: _install
-    npx tsx src/cli.ts launch {{name}} {{supply}} {{locked}} {{vesting_ms}}
+launch name supply locked vesting_ms price: _install
+    npx tsx src/cli.ts launch {{name}} {{supply}} {{locked}} {{vesting_ms}} {{price}}
 
-# Claim what has vested in the lock left by transaction <txhash> (a launch or
-# an earlier claim).
+# Claim what has vested in the lock left by transaction <txhash> (a launch, a
+# purchase's proceeds lock, or an earlier claim).
 claim txhash: _install
     npx tsx src/cli.ts claim {{txhash}}
+
+# Buy <amount> units of the token <policy_id> from its public sale, after
+# checking it is a launch of this launchpad. You pay the price into the team's
+# vesting and the sale fee to the treasury, and receive the units.
+buy policy_id amount: _install
+    npx tsx src/cli.ts buy {{policy_id}} {{amount}}
+
+# As the sale's beneficiary, claim what has vested in every proceeds lock of
+# the token <policy_id>'s sale.
+claim-proceeds policy_id: _install
+    npx tsx src/cli.ts claim-proceeds {{policy_id}}
+
+# As the sale's beneficiary, once its proceeds have fully vested, close the
+# token <policy_id>'s sale and take back the unsold units and its ada.
+close policy_id: _install
+    npx tsx src/cli.ts close {{policy_id}}
 
 clean:
     @rm -rf node_modules dist

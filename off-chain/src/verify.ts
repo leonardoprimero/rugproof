@@ -1,4 +1,4 @@
-import { deserializeAddress, type IFetcher, type UTxO } from "@meshsdk/core";
+import { deserializeAddress, type UTxO } from "@meshsdk/core";
 import { type Credential, vestedQuantity, type VestingDatum } from "@contracts-library/meshjs";
 
 import {
@@ -8,6 +8,7 @@ import {
   launchPolicy,
   VESTING_HASH,
 } from "./contract.js";
+import { type ChainReader, type ChainTxOutput, findMintTx, quantityOf } from "./core.js";
 import { chainTime, settingsRefFor } from "./settings.js";
 
 // The verifier: given a policy id, tell a token holder whether the token was
@@ -27,11 +28,7 @@ import { chainTime, settingsRefFor } from "./settings.js";
 //   addresses/{address}/utxos/{unit}     the lock's UTxOs now
 //   blocks/latest                        the chain's time
 
-/**
- * What the verifier reads: any Mesh provider (BlockfrostProvider,
- * YaciProvider, ...) is one. `get` takes a Blockfrost API path.
- */
-export type ChainReader = Pick<IFetcher, "get" | "fetchAddressUTxOs">;
+export type { ChainReader };
 
 /** The team's lock, as the launch created it and as it stands now. */
 export type LockReport = {
@@ -84,21 +81,7 @@ export type LaunchReport =
       distribution: Holding[];
     };
 
-type TxUtxos = {
-  inputs: { tx_hash: string; output_index: number }[];
-  outputs: {
-    address: string;
-    amount: { unit: string; quantity: string }[];
-    inline_datum: string | null;
-  }[];
-};
-type TxOutput = TxUtxos["outputs"][number];
-
-function quantityOf(amount: { unit: string; quantity: string }[], unit: string): bigint {
-  return amount
-    .filter((a) => a.unit === unit)
-    .reduce((sum, a) => sum + BigInt(a.quantity), 0n);
-}
+type TxOutput = ChainTxOutput;
 
 /** A vesting datum, or undefined for a datum of another shape. */
 function tryVestingDatum(datumCbor: string | null | undefined): VestingDatum | undefined {
@@ -118,19 +101,6 @@ function vestingDatumOf(output: TxOutput): VestingDatum | undefined {
   return tryVestingDatum(output.inline_datum);
 }
 
-/**
- * Blockfrost answers 404, not an empty list, for a policy id with no token.
- * Mesh's provider throws the response as JSON text.
- */
-function isNotFound(error: unknown): boolean {
-  if (typeof error !== "string") return false;
-  try {
-    return JSON.parse(error)?.data?.status_code === 404;
-  } catch {
-    return false;
-  }
-}
-
 const datumKey = (d: VestingDatum) =>
   JSON.stringify(d, (_, v) => (typeof v === "bigint" ? v.toString() : v));
 
@@ -145,11 +115,6 @@ export async function verifyLaunch(
   deployment: LaunchpadDeployment,
   policyId: string,
 ): Promise<LaunchReport> {
-  if (!/^[0-9a-f]{56}$/.test(policyId)) {
-    throw new Error(
-      `Not a policy id: expected 56 lowercase hexadecimal characters, got "${policyId}"`,
-    );
-  }
   const negative = (reason: "not-found" | "not-launch"): LaunchReport => ({
     policyId,
     launched: false,
@@ -157,19 +122,9 @@ export async function verifyLaunch(
   });
 
   // A launch mints one asset name, once: any other history is not a launch.
-  const assets: { asset: string }[] = await chain
-    .get(`assets/policy/${policyId}`)
-    .catch((error: unknown) => {
-      if (isNotFound(error)) return [];
-      throw error;
-    });
-  if (assets.length === 0) return negative("not-found");
-  if (assets.length > 1) return negative("not-launch");
-  const unit = assets[0]!.asset;
-  const history: { tx_hash: string }[] = await chain.get(`assets/${unit}/history`);
-  if (history.length !== 1) return negative("not-launch");
-  const mintTxHash = history[0]!.tx_hash;
-  const tx: TxUtxos = await chain.get(`txs/${mintTxHash}/utxos`);
+  const mint = await findMintTx(chain, policyId);
+  if (!mint.found) return negative(mint.reason === "not-found" ? "not-found" : "not-launch");
+  const { unit, mintTxHash, tx } = mint;
 
   // The proof: the policy id recomputes from one of the transaction's inputs.
   // The policy's hash commits to every parameter, so a match means the token
@@ -177,10 +132,12 @@ export async function verifyLaunch(
   const settings = settingsRefFor(deployment.settings, 0); // network-independent part
   const launched = tx.inputs.some(
     (input) =>
-      launchPolicy(settings, deployment.floors, {
-        txHash: input.tx_hash,
-        outputIndex: input.output_index,
-      }).policyId === policyId,
+      launchPolicy(
+        settings,
+        deployment.floors,
+        { txHash: input.tx_hash, outputIndex: input.output_index },
+        deployment.saleHash,
+      ).policyId === policyId,
   );
   if (!launched) return negative("not-launch");
 

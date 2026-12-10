@@ -97,21 +97,29 @@ just build-off-chain
 just test-off-chain
 ```
 
+It is importable as a library ([`off-chain/src/index.ts`](off-chain/src/index.ts)), browser-safe, with the blueprint bundled in: `Launchpad` builds launches, claims, purchases (`buy`) and closes (`close`), and finds a token's live sale (`findSale`) and its proceeds locks (`getProceedsLocks`); the pure builders behind it (`launchTokenParts`, `buyParts`, `closeParts`, `claimLockParts`) return Mesh `TxBuilder` parts; `saleDatumToData`/`decodeSaleDatum` encode the sale's datum; `verifyLaunch` is the verifier.
+
 ## contracts-library (beta)
 
 The `launch` minting policy (see [`spec/launch.md`](spec/launch.md)) builds on two validators from IOG's [contracts-library](https://github.com/input-output-hk/contracts-library):
 
-- **Linear vesting**: a token can only be minted if, in the same transaction, the team's share is locked in it for at least the launchpad's floors.
-- **Settings**: holds the launch fee, the treasury it goes to and a `pause_protocol` flag; while the flag is `true`, no token can be launched.
+- **Linear vesting**: a token can only be minted if, in the same transaction, the team's share is locked in it for at least the launchpad's floors. It also holds the ada every buyer pays in the token's public sale, locked for the team on the same schedule.
+- **Settings**: holds the launch fee, the sale fee (basis points of every purchase), the treasury both go to, and a `pause_protocol` flag; while the flag is `true`, no token can be launched (purchases and claims go on).
+
+The rest of the supply goes to one UTxO at rugproof's own `sale` validator (see [`spec/sale.md`](spec/sale.md)), which sells it at the launcher's fixed price.
 
 Both ship precompiled in `@contracts-library/meshjs`, so they aren't in `blueprint/plutus.json`. Drive the launchpad from the off-chain component, deploying it before launching any token:
 
 ```bash
-# Settings with a 25 ADA fee (the preprod deployment's) to <treasury>; every launch locks >= 20% for >= 180 days.
-just -f off-chain/Justfile settings-init 25000000 <treasury> 2000 15552000000  # saves launchpad.json
-just -f off-chain/Justfile launch <name> <supply> <locked> <vesting_ms>
-just -f off-chain/Justfile claim <launch-or-claim-tx-hash>                     # claim what has vested
-just -f off-chain/Justfile pause                                               # launching now fails
+# Settings with a 25 ADA launch fee and a 1% (100 bps) sale fee to <treasury>;
+# every launch locks >= 20% for >= 180 days.
+just -f off-chain/Justfile settings-init 25000000 <treasury> 100 2000 15552000000  # saves launchpad.json
+just -f off-chain/Justfile launch <name> <supply> <locked> <vesting_ms> <price>    # the rest goes on sale at <price> lovelace per unit
+just -f off-chain/Justfile buy <policy_id> <amount>                                # buy from the token's sale
+just -f off-chain/Justfile claim <tx-hash>                                         # claim what has vested in the lock that tx left
+just -f off-chain/Justfile claim-proceeds <policy_id>                              # the beneficiary claims the sale's vested ada
+just -f off-chain/Justfile close <policy_id>                                       # after the proceeds vest: take back the unsold units
+just -f off-chain/Justfile pause                                                   # launching now fails; buying and claiming do not
 just -f off-chain/Justfile unpause
 ```
 
@@ -121,7 +129,7 @@ The library is pre-release and not audited: its behavior and script hashes may c
 
 `verifyLaunch` in the off-chain library ([`off-chain/src/verify.ts`](off-chain/src/verify.ts)) answers, for any policy id, whether the token was launched by this launchpad. It trusts no metadata and no registry: it fetches the transaction that minted the token and recomputes the `launch` policy id from the launchpad's parameters and each of that transaction's inputs. Only a match proves the token was created under the policy, and so that its team's share was locked in the same transaction (see [`spec/launch.md`](spec/launch.md)). The report gives the lock (amount, share of the supply, schedule, beneficiary), how much has vested and how much is still locked now, and where the rest of the supply went at launch.
 
-It reads the chain through a Blockfrost-compatible API: `assets/policy/{policy_id}`, `assets/{unit}/history`, `txs/{hash}/utxos`, `addresses/{address}/utxos/{unit}` and `blocks/latest`. The Yaci devnet's indexer serves all of them except `assets/policy/{policy_id}`, so the devnet end-to-end test answers that one from the indexer's `assets/policy/{policy}/history`.
+It reads the chain through a Blockfrost-compatible API: `assets/policy/{policy_id}`, `assets/{unit}/history`, `txs/{hash}/utxos`, `addresses/{address}/utxos/{unit}` and `blocks/latest`. The Yaci devnet's indexer serves all of them except `assets/policy/{policy_id}`, so on a devnet `chainReader` ([`off-chain/src/node.ts`](off-chain/src/node.ts)) answers that one from the indexer's `assets/policy/{policy}/history`. The sale finder (`findSaleUtxo`) reads the same paths: it takes the sale output the mint transaction created and follows it through every purchase to the live sale UTxO, so a copy made with the same datum is not taken for the sale.
 
 ## Frontend
 
@@ -145,7 +153,7 @@ Building Mesh for the browser needs Node's built-ins, so [`frontend/vite.config.
 
 ## Devnet: Yaci DevKit
 
-The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test and the off-chain end-to-end test (Settings, a launch at the floors, launches rejected below the floor and while paused, a claim), and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
+The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test and the off-chain end-to-end test (Settings; a launch at the floors with the rest of the supply on sale; a purchase; bad purchases (underpaid proceeds, missing fee, changed datum) and an early close submitted and rejected by the node; launches rejected below the floor and while paused, while a purchase still goes through; claims of the lock and of the sale's proceeds; the close after the proceeds have vested; the verifier), and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
 
 ```bash
 just test-integration

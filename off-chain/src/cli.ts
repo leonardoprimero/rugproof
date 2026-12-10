@@ -1,6 +1,13 @@
 import { deserializeAddress } from "@meshsdk/core";
+import { vestedQuantity } from "@contracts-library/meshjs";
 
-import { assertValidFloors, hasBundledBlueprint, type LaunchFloors } from "./contract.js";
+import {
+  assertValidFloors,
+  decodeVestingDatum,
+  hasBundledBlueprint,
+  type LaunchFloors,
+  saleValidator,
+} from "./contract.js";
 import {
   createLaunchpadFromEnv,
   createWalletFromEnv,
@@ -14,7 +21,9 @@ import {
   waitForTx,
   waitUntil,
 } from "./node.js";
-import { launchSettings } from "./settings.js";
+import { saleUnit } from "./sale.js";
+import { assertValidSaleFee, chainTime, launchSettings } from "./settings.js";
+import { verifyLaunch } from "./verify.js";
 
 // Runnable entry point for `just dev` / `npm start` and the launchpad commands.
 // It submits real transactions when the blueprint is bundled and the required
@@ -23,10 +32,13 @@ import { launchSettings } from "./settings.js";
 // "pre" hooks call scripts/bundle-blueprint.mjs).
 //
 //   npm start                                   # status: blueprint + env + settings
-//   npx tsx src/cli.ts settings-init <launchFee> <treasury> <minLockedBps> <minVestingMs> [applyDelayMs]
+//   npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> [applyDelayMs]
 //   npx tsx src/cli.ts pause | unpause           # propose + apply the pause flag
-//   npx tsx src/cli.ts launch <tokenName> <supply> <locked> <vestingMs>
+//   npx tsx src/cli.ts launch <tokenName> <supply> <locked> <vestingMs> <price>
 //   npx tsx src/cli.ts claim <txHash>            # claim what a lock has vested
+//   npx tsx src/cli.ts buy <policyId> <amount>   # buy from a token's public sale
+//   npx tsx src/cli.ts claim-proceeds <policyId> # claim the sale's vested ada
+//   npx tsx src/cli.ts close <policyId>          # after the proceeds vest: take the unsold tokens
 
 async function printStatus(): Promise<void> {
   if (!hasBundledBlueprint()) {
@@ -36,7 +48,7 @@ async function printStatus(): Promise<void> {
     );
     return;
   }
-  console.log("Bundled on-chain blueprint: launch (mint).");
+  console.log("Bundled on-chain blueprint: launch (mint), sale (spend).");
   console.log("");
 
   const env = loadEnv();
@@ -49,7 +61,9 @@ async function printStatus(): Promise<void> {
   const deployment = loadDeployment();
   if (deployment === null) {
     console.log("Environment ready. No launchpad yet; deploy one with:");
-    console.log("  npx tsx src/cli.ts settings-init <launchFee> <treasury> <minLockedBps> <minVestingMs>");
+    console.log(
+      "  npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs>",
+    );
     return;
   }
   const { floors } = deployment;
@@ -61,6 +75,7 @@ async function printStatus(): Promise<void> {
     const { current, pending } = await settings.read();
     console.log(`Settings: pause_protocol = ${current.paused}`);
     console.log(`  launch fee: ${current.launchFee} lovelace to ${current.treasury}`);
+    console.log(`  sale fee: ${current.saleFeeBps} bps of every purchase`);
     if (pending) {
       const at = new Date(pending.applyAfter).toISOString();
       console.log(`  pending: pause_protocol = ${pending.value.paused} (apply after ${at})`);
@@ -117,6 +132,7 @@ function safeNumber(name: string, value: string | undefined): number {
 async function settingsInit(
   launchFee: bigint,
   treasury: string,
+  saleFeeBps: number,
   floors: LaunchFloors,
   applyDelay: number,
 ): Promise<void> {
@@ -136,15 +152,19 @@ async function settingsInit(
     network: await resolveNetwork(env, provider),
     launchFee,
     treasury,
+    saleFeeBps,
     applyDelay,
   });
   await built.sign();
   await built.submit();
   const { txHash } = built;
   await waitForTx(provider, txHash, address);
-  saveDeployment({ settings: deployment, floors });
+  saveDeployment({ settings: deployment, floors, saleHash: saleValidator().hash });
 
-  console.log(`Settings launched: fee ${launchFee} lovelace to ${treasury}, not paused.`);
+  console.log(
+    `Settings launched: fee ${launchFee} lovelace to ${treasury}, ` +
+      `sale fee ${saleFeeBps} bps, not paused.`,
+  );
   console.log(`  tx: ${txHash}`);
   console.log(
     `  floors: ${floors.minLockedBps} bps locked for ${floors.minVestingMs} ms; ` +
@@ -195,6 +215,7 @@ async function launch(
   supply: bigint,
   locked: bigint,
   vestingMs: number,
+  price: bigint,
 ): Promise<void> {
   const { launchpad, wallet, provider } = await connect();
 
@@ -202,7 +223,7 @@ async function launch(
   const topped = await topupOnDevnet(provider, address, "10000"); // 10,000 ADA
   if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
 
-  // The wallet's own key is the beneficiary of the lock.
+  // The wallet's own key is the beneficiary of the lock and of the sale.
   const { pubKeyHash } = deserializeAddress(address);
   const { built, policyId } = await launchpad.launch({
     tokenName,
@@ -210,6 +231,7 @@ async function launch(
     locked,
     vestingMs,
     beneficiary: { kind: "key", hash: pubKeyHash },
+    price,
   });
   await built.sign(); // the wallet signs
   await built.submit();
@@ -217,10 +239,17 @@ async function launch(
   await waitForTx(provider, txHash, address);
 
   console.log(`Launched "${tokenName}": ${supply} minted, ${locked} locked for ${vestingMs} ms.`);
+  if (supply > locked) {
+    console.log(`  on sale: ${supply - locked} at ${price} lovelace each`);
+  }
   console.log(`  policy id: ${policyId}`);
   console.log(`  tx: ${txHash}`);
   console.log("Claim what has vested with:");
   console.log(`  npx tsx src/cli.ts claim ${txHash}`);
+  if (supply > locked) {
+    console.log("Claim the sale's vested proceeds with:");
+    console.log(`  npx tsx src/cli.ts claim-proceeds ${policyId}`);
+  }
 }
 
 async function claim(txHash: string): Promise<void> {
@@ -236,9 +265,78 @@ async function claim(txHash: string): Promise<void> {
   await built.submit();
   await waitForTx(provider, built.txHash, await wallet.getChangeAddress());
 
-  console.log("Claimed the vested tokens to your wallet.");
+  console.log("Claimed what has vested to your wallet.");
   console.log(`  tx: ${built.txHash}`);
   console.log("Claim the rest later from this transaction's remainder.");
+}
+
+async function buy(policyId: string, amount: bigint): Promise<void> {
+  const { launchpad, provider, wallet, chain } = await connect();
+  const deployment = loadDeployment()!;
+
+  // Buy only from a token this launchpad launched.
+  const report = await verifyLaunch(chain, deployment, policyId);
+  if (!report.launched) {
+    throw new Error(`${policyId} is not a token launched by this launchpad (${report.reason}).`);
+  }
+
+  const address = await wallet.getChangeAddress();
+  const topped = await topupOnDevnet(provider, address, "10000");
+  if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
+
+  const { built, quote, sale } = await launchpad.buy(policyId, amount);
+  await built.sign();
+  await built.submit();
+  await waitForTx(provider, built.txHash, address);
+
+  console.log(`Bought ${amount} units at ${sale.datum.price} lovelace each.`);
+  console.log(`  locked for the team: ${quote.proceeds} lovelace, vesting until ${new Date(sale.datum.proceedsEnd).toISOString()}`);
+  console.log(`  fee to the launchpad: ${quote.fee} lovelace`);
+  console.log(`  tx: ${built.txHash}`);
+}
+
+async function claimProceeds(policyId: string): Promise<void> {
+  const { launchpad, provider, wallet } = await connect();
+  const minted = await launchpad.getMintedSale(policyId);
+  if (minted === undefined) throw new Error(`Token ${policyId} opened no sale.`);
+
+  const now = await chainTime(provider);
+  const locks = await launchpad.getProceedsLocks(minted);
+  const address = await wallet.getChangeAddress();
+  let claimed = 0;
+  for (const lock of locks) {
+    // Skip a lock with nothing new to release: what has vested by now is
+    // already out of it.
+    const datum = decodeVestingDatum(lock.output.plutusData!);
+    const total = datum.vesting[0]!.total;
+    const stillLocked = total - vestedQuantity(total, datum.startTime, datum.endTime, now);
+    const held = BigInt(lock.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0");
+    if (held <= stillLocked) continue;
+    const built = await launchpad.claim(lock, now);
+    await built.sign();
+    await built.submit();
+    await waitForTx(provider, built.txHash, address);
+    claimed += 1;
+    console.log(`Claimed the vested ada of ${lock.input.txHash}#${lock.input.outputIndex}.`);
+    console.log(`  tx: ${built.txHash}`);
+  }
+  console.log(
+    claimed === 0
+      ? `Nothing to claim yet from ${locks.length} proceeds lock(s).`
+      : `Claimed from ${claimed} of ${locks.length} proceeds lock(s).`,
+  );
+}
+
+async function close(policyId: string): Promise<void> {
+  const { launchpad, provider, wallet } = await connect();
+  const { built, sale } = await launchpad.close(policyId);
+  await built.sign();
+  await built.submit();
+  await waitForTx(provider, built.txHash, await wallet.getChangeAddress());
+
+  const unsold = sale.utxo.output.amount.find((a) => a.unit === saleUnit(sale.datum))?.quantity ?? "0";
+  console.log(`Closed the sale: ${unsold} unsold units returned to your wallet.`);
+  console.log(`  tx: ${built.txHash}`);
 }
 
 async function main(): Promise<void> {
@@ -250,22 +348,25 @@ async function main(): Promise<void> {
       await printStatus();
       break;
     case "settings-init": {
-      if (args.length < 4) {
+      if (args.length < 5) {
         throw new Error(
-          "usage: settings-init <launchFee> <treasury> <minLockedBps> <minVestingMs> [applyDelayMs]",
+          "usage: settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> [applyDelayMs]",
         );
       }
+      const saleFeeBps = safeNumber("saleFeeBps", args[2]);
       const floors = {
-        minLockedBps: safeNumber("minLockedBps", args[2]),
-        minVestingMs: safeNumber("minVestingMs", args[3]),
+        minLockedBps: safeNumber("minLockedBps", args[3]),
+        minVestingMs: safeNumber("minVestingMs", args[4]),
       };
-      // Refuse floors no launch could meet before paying to deploy them.
+      // Refuse values no launch could use before paying to deploy them.
+      assertValidSaleFee(saleFeeBps);
       assertValidFloors(floors);
       await settingsInit(
         wholeNumber("launchFee", args[0]),
         args[1]!,
+        saleFeeBps,
         floors,
-        safeNumber("applyDelayMs", args[4] ?? "0"),
+        safeNumber("applyDelayMs", args[5] ?? "0"),
       );
       break;
     }
@@ -276,14 +377,15 @@ async function main(): Promise<void> {
       await setPaused(false);
       break;
     case "launch":
-      if (args.length < 4) {
-        throw new Error("usage: launch <tokenName> <supply> <locked> <vestingMs>");
+      if (args.length < 5) {
+        throw new Error("usage: launch <tokenName> <supply> <locked> <vestingMs> <price>");
       }
       await launch(
         args[0]!,
         wholeNumber("supply", args[1]),
         wholeNumber("locked", args[2]),
         safeNumber("vestingMs", args[3]),
+        wholeNumber("price", args[4]),
       );
       break;
     case "claim":
@@ -292,10 +394,28 @@ async function main(): Promise<void> {
       }
       await claim(args[0]!);
       break;
+    case "buy":
+      if (args.length < 2) {
+        throw new Error("usage: buy <policyId> <amount>");
+      }
+      await buy(args[0]!, wholeNumber("amount", args[1]));
+      break;
+    case "claim-proceeds":
+      if (args.length < 1) {
+        throw new Error("usage: claim-proceeds <policyId>");
+      }
+      await claimProceeds(args[0]!);
+      break;
+    case "close":
+      if (args.length < 1) {
+        throw new Error("usage: close <policyId>");
+      }
+      await close(args[0]!);
+      break;
     default:
       throw new Error(
         `Unknown command "${command}". ` +
-          "Use: status | settings-init | pause | unpause | launch | claim",
+          "Use: status | settings-init | pause | unpause | launch | claim | buy | claim-proceeds | close",
       );
   }
 }

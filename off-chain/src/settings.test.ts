@@ -1,8 +1,9 @@
 import { mConStr0, pubKeyAddress, serializeAddressObj, serializeData } from "@meshsdk/core";
-import { settingsDatumToData } from "@contracts-library/meshjs";
+import { addressToData, settingsDatumToData } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
 import {
+  assertValidSaleFee,
   decodeSettings,
   type LaunchParams,
   launchSettingsData,
@@ -55,10 +56,15 @@ describe("Launchpad Settings off-chain", () => {
 
   it("encodes LaunchSettings { params: LaunchParams } as the on-chain type", () => {
     const cbor = serializeData(
-      launchSettingsData({ paused: false, launchFee: 5_000_000n, treasury: ENTERPRISE }),
+      launchSettingsData({
+        paused: false,
+        launchFee: 5_000_000n,
+        treasury: ENTERPRISE,
+        saleFeeBps: 100,
+      }),
       "Mesh",
     );
-    // Constr 0 [Constr 0 [False, 5_000_000, Address { Key(33..), None }]]
+    // Constr 0 [Constr 0 [False, 5_000_000, Address { Key(33..), None }, 100]]
     expect(cbor).toBe(
       "d8799f" + // LaunchSettings
         "d8799f" + // LaunchParams
@@ -68,14 +74,15 @@ describe("Launchpad Settings off-chain", () => {
         `d8799f581c${KEY}ff` + // payment_credential: VerificationKey
         "d87a80" + // stake_credential: None
         "ff" +
+        "1864" + // sale_fee_bps: 100
         "ff" +
         "ff",
     );
   });
 
   it.each([ENTERPRISE, BASE])("round-trips the value and a pending proposal (%s)", (treasury) => {
-    const current: LaunchParams = { paused: false, launchFee: 5_000_000n, treasury };
-    const next: LaunchParams = { ...current, paused: true };
+    const current: LaunchParams = { paused: false, launchFee: 5_000_000n, treasury, saleFeeBps: 100 };
+    const next: LaunchParams = { ...current, paused: true, saleFeeBps: 250 };
     expect(decodeSettings(datumCbor(current, next, 1_700_000_000_000), 0).state).toEqual({
       current,
       pending: { value: next, applyAfter: 1_700_000_000_000 },
@@ -83,7 +90,7 @@ describe("Launchpad Settings off-chain", () => {
   });
 
   it("decodes a datum with no pending proposal", () => {
-    const current: LaunchParams = { paused: true, launchFee: 2_000_000n, treasury: BASE };
+    const current: LaunchParams = { paused: true, launchFee: 2_000_000n, treasury: BASE, saleFeeBps: 0 };
     expect(decodeSettings(datumCbor(current, null, null), 0).state).toEqual({
       current,
       pending: null,
@@ -96,5 +103,25 @@ describe("Launchpad Settings off-chain", () => {
       "Mesh",
     );
     expect(() => decodeSettings(cbor, 0)).toThrow(/not a LaunchSettings record/);
+  });
+
+  it("rejects the layout before the public sale (no sale fee)", () => {
+    // Constr 0 [Constr 0 [False, 5_000_000, Address]]: three fields, not four.
+    const cbor = serializeData(
+      settingsDatumToData({
+        current: mConStr0([mConStr0([mConStr0([]), 5_000_000, addressToData(ENTERPRISE)])]),
+        next: null,
+        nextApply: null,
+      }),
+      "Mesh",
+    );
+    expect(() => decodeSettings(cbor, 0)).toThrow(/not a LaunchSettings record/);
+  });
+
+  it("accepts sale fees from 0 to 10000 bps, whole numbers only", () => {
+    for (const ok of [0, 1, 100, 10_000]) expect(() => assertValidSaleFee(ok)).not.toThrow();
+    for (const bad of [-1, 10_001, 1.5, Number.NaN]) {
+      expect(() => assertValidSaleFee(bad)).toThrow(/sale fee/);
+    }
   });
 });
