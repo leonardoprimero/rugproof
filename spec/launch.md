@@ -295,8 +295,8 @@ token was launched under those floors. The lock and its schedule are then read
 from that transaction's output at the vesting script, and what is left of the
 lock from the vesting script's current UTxOs at the same address and with the
 same datum. The sale, if any, is that transaction's output at the sale script.
-Its `SaleDatum` never changes, but anyone can create a copy with the same datum
-, so the live sale is found by following continuations: from the
+Its `SaleDatum` never changes, but anyone can create a copy with the same datum,
+so the live sale is found by following continuations: from the
 mint transaction's sale output, follow each transaction that spent it with
 `Buy`, which has exactly one sale-script output, its continuation, up to the
 current UTxO. A transaction that spends it with `Close` ends the sale: it may
