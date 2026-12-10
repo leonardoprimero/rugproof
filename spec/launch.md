@@ -21,16 +21,19 @@ trusting the team, an auditor or the launchpad: if a token's policy id is a
 least `min_vesting_ms` at the moment it came into existence, and the rest of
 the supply was put up for sale at a fixed price raising at least `min_raise` if
 it sells out. Any token beyond the locked share must be bought at that public
-price, no sooner than `min_sale_delay_ms` after the launch, in purchases of at
-most `max_buy_bps` of the sale, with the money locked for the team for the full
+price, no sooner than `min_sale_delay_ms` after the launch, no faster than the
+sale's linear release over `sale_ramp_ms`, in purchases of at most
+`max_buy_bps` of the sale, with the money locked for the team for the full
 proceeds duration (at least `min_vesting_ms`) from each purchase. The vesting
 contract has no way to release locked funds early, to the team or to anyone
-else.
+else. So the team cannot dump its locked tokens or take the raise at once.
 
 What this does **not** promise: the team can still buy its own sale through
-other wallets, at that cost (see [`sale.md`](sale.md), "What the sale
-guarantees"). It cannot get those tokens for free, in secret, at once, or
-before the public can buy.
+other wallets, at the public price, at the ramp's pace, with the money locked
+for itself (see [`sale.md`](sale.md), "What the sale guarantees"). It cannot
+get those tokens for free, before the public can buy, or faster than the ramp
+releases them. Every purchase is on-chain, but nothing on-chain says which
+buyer is the team.
 
 ## Actors
 
@@ -68,6 +71,7 @@ Parameters:
 | `min_raise`           | Minimum lovelace the sale raises if it sells out (`price * for_sale`).     |
 | `min_sale_delay_ms`   | Minimum time between the launch and the sale's opening, in milliseconds.  |
 | `max_buy_bps`         | Largest purchase per transaction, in basis points of the units for sale. Must be in `1..10_000`. |
+| `sale_ramp_ms`        | The sale is released linearly over this many ms from its opening. Must be positive. |
 | `utxo_ref`            | The UTxO that must be spent to mint. Makes the policy one-shot.            |
 
 Parameters are applied in the order of this table.
@@ -77,8 +81,18 @@ Redeemer: ignored.
 A mint is accepted only if all of these hold:
 
 1. **Live.** The Settings UTxO is a reference input and `pause_protocol` is
-   `False`, and `1 <= max_buy_bps <= 10_000` (a launchpad deployed outside
-   that range launches nothing).
+   `False`. The deployment and Settings are not degenerate (a launchpad
+   deployed otherwise launches nothing, even a token whose whole supply is
+   locked):
+   - `1 <= max_buy_bps <= 10_000`;
+   - `min_sale_delay_ms > 0`: a sale opens strictly after its launch, so no
+     purchase can share the launch's block;
+   - `min_raise > 0`: selling out raises something;
+   - `sale_ramp_ms > 0`: the release ramp has a length;
+   - the payment credential of the Settings `treasury` is not
+     `Script(sale_hash)`: otherwise each purchase's fee output would be a
+     second output at the sale script, which the `sale` validator rejects, and
+     the sale would be frozen until it can be closed.
 2. **One-shot.** `utxo_ref` is spent by the transaction.
 3. **One token.** Exactly one asset name is minted under the policy, with a
    positive quantity (the `supply`). Burning is not possible.
@@ -112,6 +126,7 @@ A mint is accepted only if all of these hold:
      - `max_buy_bps` = the `max_buy_bps` parameter, and
        `for_sale * max_buy_bps >= 10_000` (at least one unit can be bought
        per purchase);
+     - `sale_ramp_ms` = the `sale_ramp_ms` parameter;
      - `beneficiary` = the team lock's beneficiary;
      - `proceeds_duration >= min_vesting_ms`, and `proceeds_duration > 0`
        whatever the floor is;
@@ -177,8 +192,8 @@ The sale's transactions; see [`sale.md`](sale.md).
   would make the vesting contract reject claims; more would sit outside the
   schedule, where the beneficiary can take it at the first claim.
 - **I5 — Floors are immutable.** `min_locked_bps`, `min_vesting_ms`,
-  `min_raise`, `min_sale_delay_ms` and `max_buy_bps` are parameters, so they
-  are part of the policy id. The admin cannot weaken them for a deployed
+  `min_raise`, `min_sale_delay_ms`, `max_buy_bps` and `sale_ramp_ms` are
+  parameters, so they are part of the policy id. The admin cannot weaken them for a deployed
   launchpad; the Settings instance carries only the pause flag, the launch and
   sale fees and the treasury.
 - **I6 — One fee per launch.** The fee output is tagged with the policy id, so
@@ -201,12 +216,22 @@ The sale's transactions; see [`sale.md`](sale.md).
   only be closed after `close_after`, which is no earlier than the team lock's
   `end_time`. Whatever the team gets back from the sale, it gets once its own
   locked tokens have fully vested, not before.
-- **I11 — No dust sale.** Selling out raises at least `min_raise`, so buying
-  the whole rest, by anyone, locks at least that much for the team.
+- **I11 — No dust sale.** Selling out raises at least `min_raise`, which must
+  be positive, so buying the whole rest, by anyone, locks at least that much
+  for the team. How much is a dust price is the deployment's choice of
+  `min_raise`.
 - **I12 — No buying in the dark.** The sale opens at least
-  `min_sale_delay_ms` after the launch's upper bound, so no purchase, the
+  `min_sale_delay_ms > 0` after the launch's upper bound, so no purchase, the
   team's included, can be chained onto the launch before the sale is public,
   and no purchase takes more than `max_buy_bps` of it.
+- **I13 — No sell-out in one block.** The sale's `sale_ramp_ms` is the
+  launchpad's, and positive: the `sale` validator lets at most the elapsed
+  share of the ramp be sold in total, so chained purchases in one block take
+  at most what has been released, and the whole sale needs at least
+  `sale_ramp_ms` from its opening.
+- **I14 — Purchases cannot be frozen by Settings.** The Settings treasury
+  cannot be at the sale script, so a purchase's fee output is never taken for
+  a second sale output.
 
 ## Verifying a token
 
@@ -222,8 +247,8 @@ Its `SaleDatum` never changes, but anyone can create a copy with the same datum
 (JD-A-003), so the live sale is found by following continuations: from the
 mint transaction's sale output, the sale-script output of each transaction
 that spent it, up to the current UTxO (see [`sale.md`](sale.md)). The price,
-`for_sale`, cap, opening and close times are read from that datum, and the
-purchases from those transactions.
+`for_sale`, cap, release ramp, opening and close times are read from that
+datum, and the purchases from those transactions.
 
 A policy id is not a `launch` policy when nothing was minted under it, when
 more than one asset name or more than one mint or burn exists under it (a
@@ -260,5 +285,5 @@ recomputes it.
   nobody else can ever take the locked share. The floors are deployment
   configuration (`launchpad.json`, written by `just settings-init`), not code
   constants; the sale floors (`min_raise`, `min_sale_delay_ms`,
-  `max_buy_bps`) are launch parameters too and belong in the same
-  configuration.
+  `max_buy_bps`, `sale_ramp_ms`) are launch parameters too and belong in the
+  same configuration.

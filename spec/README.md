@@ -25,5 +25,6 @@ against: if the code and the spec disagree, one of them is wrong.
   the team's share is locked in the linear vesting contract in the same
   transaction, and the rest of the supply goes to one public sale.
 - [`sale.md`](sale.md): the public sale: buyers pay a fixed price, after a
-  public opening delay, in capped purchases, and the ada each purchase pays is
-  locked in the linear vesting contract for the team, from that purchase.
+  public opening delay, as the sale is released linearly over a ramp, in
+  capped purchases, and the ada each purchase pays is locked in the linear
+  vesting contract for the team, from that purchase.

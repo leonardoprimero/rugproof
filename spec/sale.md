@@ -7,18 +7,22 @@ At launch, the team cannot mint itself free tokens (see
 contracts-library linear vesting contract, and **every other unit goes to one
 public sale**, a UTxO at the `sale` script.
 
-Anyone can buy from the sale at a fixed price, from a public opening time on,
-in purchases capped at a share of the sale. The ada a buyer pays never reaches
-the team directly: each purchase locks it in the same
+Anyone can buy from the sale at a fixed price, from a public opening time on.
+The sale is **released linearly over a ramp** (`sale_ramp_ms`): at any time,
+at most the elapsed share of the ramp can have been sold in total, and each
+purchase is also capped at a share of the sale. The ada a buyer pays never
+reaches the team directly: each purchase locks it in the same
 [contracts-library](https://github.com/input-output-hk/contracts-library)
 linear vesting contract, for the team, vesting over the full proceeds duration
-**counted from that purchase**. The team can neither dump tokens nor take the
-raise at once, however late in the sale a purchase happens.
+**counted from that purchase**. The team cannot dump its locked tokens or take
+the raise at once, however late in the sale a purchase happens. It can still
+buy through other wallets, at the public price, at the ramp's pace, with the
+money locked for itself (see below).
 
 The sale has no admin path. Its terms (token, price, units for sale, purchase
-cap, opening time, beneficiary, proceeds duration, close time, fee and
-treasury) are written once by the `launch` policy and never change; pausing
-the launchpad stops new launches only, never purchases or claims.
+cap, release ramp, opening time, beneficiary, proceeds duration, close time,
+fee and treasury) are written once by the `launch` policy and never change;
+pausing the launchpad stops new launches only, never purchases or claims.
 
 ## What the sale guarantees, and what it does not
 
@@ -33,10 +37,16 @@ The guarantee is narrower than "the team gets no tokens":
     `min_sale_delay_ms` after the launch transaction, so the sale is on-chain
     and visible before anyone, the team included, can buy;
   - takes at most `max_buy_bps` of the units put up for sale;
+  - leaves at most the elapsed share of the release ramp sold in total:
+    `sold * sale_ramp_ms <= for_sale * (now_from - sale_start)`, so however
+    many purchases are chained, in one block or many, the whole sale cannot
+    be bought before `sale_start + sale_ramp_ms`;
   - locks `amount * price` lovelace for the team for the full proceeds
     duration from the purchase, and pays the launchpad fee on top.
 - **Selling out raises at least `min_raise`.** The launch requires
-  `price * for_sale >= min_raise`, so a dust price is not possible.
+  `price * for_sale >= min_raise`, and a launchpad's `min_raise` must be
+  positive, so a price is only as low as the deployment's raise floor
+  allows; with a meaningful floor, a dust price is not possible.
 - **Unsold tokens return to the team only after its lock has fully vested.**
   The sale can be closed only after `close_after`, which is no earlier than
   the end of the team lock.
@@ -51,13 +61,19 @@ tokens at the public price and pays for them exactly like a buyer:
   `min_raise`, released linearly over at least `min_vesting_ms` from each
   purchase;
 - the launchpad fee, `fee_bps` of the price, which it does not get back;
-- at least `ceil(10_000 / max_buy_bps)` purchase transactions, one per block
-  (there is one sale UTxO), each starting no sooner than `sale_start`, with
-  their own transaction fees, all visible on-chain and to the verifier.
+- at least `ceil(10_000 / max_buy_bps)` purchase transactions, each with its
+  own transaction fee, all on-chain and visible to the verifier. They can
+  chain inside one block (each spends the previous one's continuation), so
+  the cap alone does not spread them over time;
+- **time**: the release ramp lets at most the elapsed share of
+  `sale_ramp_ms` be sold in total, so buying the whole rest takes at least
+  `sale_ramp_ms` from `sale_start`, during which anyone else can buy what
+  is released too.
 
 It holds those tokens freely, so a team with the capital can still buy and
-sell. Rugproof makes that cost and its timing public; it does not make it
-impossible.
+sell, at the public price and no faster than the ramp. The purchases are
+public, but nothing on-chain says which buyer is the team. Rugproof makes that
+cost and its pace public; it does not make it impossible.
 
 ## Actors
 
@@ -93,7 +109,7 @@ same `vesting_hash`. Every per-launch term lives in the datum, so all launches
 of a launchpad share one sale script.
 
 Constant: `max_buy_validity_ms = 86_400_000` (one day), the widest validity
-range a purchase may have (see rule 6).
+range a purchase may have (see rule 7).
 
 Datum (`SaleDatum`, inline, immutable), fields in this order:
 
@@ -104,6 +120,7 @@ Datum (`SaleDatum`, inline, immutable), fields in this order:
 | `price`             | Lovelace per unit. Positive; `price * for_sale >= min_raise`.                        |
 | `for_sale`          | Units put up for sale at launch (the supply less the team lock).                    |
 | `max_buy_bps`       | Largest purchase per transaction, in basis points of `for_sale`.                    |
+| `sale_ramp_ms`      | The sale is released linearly over this many ms from `sale_start`. Positive.        |
 | `sale_start`        | No purchase before this time (POSIX ms).                                             |
 | `beneficiary`       | Credential (key or script) that receives the proceeds and may close.                 |
 | `proceeds_duration` | Every purchase's proceeds vest over exactly this many ms, from the purchase.        |
@@ -129,9 +146,24 @@ included between them). A purchase is accepted only if all of these hold:
    UTxO.
 4. **Open.** The validity range has a finite lower bound, and
    `now_from >= sale_start`.
-5. **Capped.** `amount * 10_000 <= for_sale * max_buy_bps`. The cap is a share
-   of what was put up for sale, not of what is left, so it stays the same for
-   the life of the sale.
+5. **Capped and released.**
+   - `amount * 10_000 <= for_sale * max_buy_bps`. The cap is a share of what
+     was put up for sale, not of what is left, so it stays the same for the
+     life of the sale.
+   - With `sold_after = for_sale - (units in the sale UTxO - amount)`, the
+     units sold since the launch once this purchase is made:
+     `sold_after * sale_ramp_ms <= for_sale * (now_from - sale_start)`.
+     Purchases can chain inside one block, each spending the previous one's
+     continuation, so a per-transaction cap alone does not spread a sale over
+     time; this bound is on the total, so it does. `now_from` is chosen by
+     the buyer, but the ledger only includes the transaction once the current
+     slot has reached it, so the release follows the chain's clock. The check
+     has no division and Plutus integers are unbounded, so it cannot round or
+     overflow. At `now_from = sale_start` nothing is released yet; the first
+     unit is released `ceil(sale_ramp_ms / for_sale)` ms after the opening
+     (at most `sale_ramp_ms`, since `for_sale >= 1`), a full capped purchase
+     after `max_buy_bps / 10_000` of the ramp (rounded up to the next
+     millisecond), and the whole sale exactly at `sale_start + sale_ramp_ms`.
 6. **Continuation.** Exactly one output goes to the sale script, and it:
    - sits at the spent UTxO's exact address, payment and stake credential;
    - carries the exact same inline datum;
@@ -188,9 +220,9 @@ The sale is opened by the launch transaction, which the `launch` policy checks
 (see [`launch.md`](launch.md), rule 6): the sale output holds exactly the part
 of the supply that is not locked and records it in `for_sale`; its datum names
 the launched token, a price with `price * for_sale >= min_raise`, the
-launchpad's `max_buy_bps` (at least one unit buyable per purchase), a
-`sale_start` at least `min_sale_delay_ms` after the launch's validity upper
-bound, the team lock's beneficiary, a `proceeds_duration` of at least
+launchpad's `max_buy_bps` (at least one unit buyable per purchase), the
+launchpad's `sale_ramp_ms`, a `sale_start` at least `min_sale_delay_ms` after
+the launch's validity upper bound, the team lock's beneficiary, a `proceeds_duration` of at least
 `min_vesting_ms`, a `close_after` no earlier than the team lock's `end_time`,
 and the Settings' current `sale_fee_bps` and `treasury`.
 
@@ -205,7 +237,11 @@ and the Settings' current `sale_fee_bps` and `treasury`.
 A builder sets the lower bound at or before the current slot (and no earlier
 than `sale_start`), the upper bound a few minutes later, and the proceeds
 lock's `start_time` to the upper bound, `end_time = start_time +
-proceeds_duration`, `recovery_time = end_time + 1`.
+proceeds_duration`, `recovery_time = end_time + 1`. The most a purchase can
+buy is the smaller of the cap, `floor(for_sale * max_buy_bps / 10_000)`, and
+what the ramp has released at the lower bound and is not sold yet,
+`floor(for_sale * (now_from - sale_start) / sale_ramp_ms) - sold_before`;
+a lower bound at the current slot releases the most.
 
 The proceeds lock needs min-ada, so when `cost` is below it the buyer locks
 more than the price: the lock's `total` and its lovelace are both raised to
@@ -226,8 +262,8 @@ The vesting contract's own `Claim`, once per proceeds lock, unchanged.
 ## Invariants
 
 - **S1 — Immutable terms.** Every continuation carries the spent UTxO's datum
-  verbatim at the same full address, so price, units for sale, cap, opening
-  time, beneficiary, proceeds duration, close time, fee and treasury never
+  verbatim at the same full address, so price, units for sale, cap, ramp,
+  opening time, beneficiary, proceeds duration, close time, fee and treasury never
   change, and the sale cannot be moved to a stake credential someone else
   controls.
 - **S2 — Paid units only.** A purchase takes exactly `amount` units out of the
@@ -256,25 +292,48 @@ The vesting contract's own `Claim`, once per proceeds lock, unchanged.
 - **S7 — No admin.** The sale reads no Settings and has no admin redeemer.
 - **S8 — Public opening.** No purchase can be included before `sale_start`,
   which is at least `min_sale_delay_ms` after the launch transaction's upper
-  bound, so the launcher cannot chain a purchase onto its own launch.
+  bound, and the `launch` policy requires `min_sale_delay_ms > 0`, so the
+  launcher cannot chain a purchase onto its own launch.
 - **S9 — Capped purchases.** No transaction buys more than `max_buy_bps` of
-  `for_sale`. With one sale UTxO, buying the whole sale takes at least
-  `ceil(10_000 / max_buy_bps)` transactions in as many blocks.
+  `for_sale`, so buying the whole sale takes at least
+  `ceil(10_000 / max_buy_bps)` transactions. They can chain inside one block,
+  so the cap alone bounds their number, not their pace (S10 does).
+- **S10 — Linear release.** At any time `t`, at most
+  `for_sale * (t - sale_start) / sale_ramp_ms` units have been sold in total,
+  however many purchases were chained: every purchase checks the units sold
+  once it is made against its own lower bound, which the chain's clock has
+  reached when it is included. The whole sale cannot be bought before
+  `sale_start + sale_ramp_ms`, and is buyable from then on (subject to the
+  cap per transaction). The `launch` policy requires `sale_ramp_ms > 0`.
+- **S11 — Purchases are never frozen by the fee.** The `launch` policy
+  rejects a Settings treasury whose payment credential is the sale script:
+  each purchase's fee output would otherwise be a second output at the sale
+  script, which rule 6 rejects, and the sale could not sell until closed.
 
 ## Known limits
 
 - **The team can buy.** See "What the sale guarantees" above: through other
-  wallets, at the public price, after the opening delay, in capped purchases,
-  with the price locked in its own vesting for the full proceeds duration and
-  the fee lost. On-chain rules cannot tell who a buyer is.
-- **One purchase per block.** There is one sale UTxO and every purchase spends
-  it, so concurrent buyers contend for it; a buyer whose transaction loses the
-  race rebuilds it against the new sale UTxO. A whale can also buy one capped
-  purchase per block.
+  wallets, at the public price, after the opening delay, no faster than the
+  ramp, with the price locked in its own vesting for the full proceeds
+  duration and the fee lost. On-chain rules cannot tell who a buyer is.
+- **One sale UTxO, chained purchases.** Every purchase spends the one sale
+  UTxO, so concurrent buyers contend for it; a buyer whose transaction loses
+  the race rebuilds it against the new sale UTxO. Purchases can chain inside
+  one block (each spends the previous continuation), so whoever submits first
+  can take everything the ramp has released so far, in capped purchases. The
+  ramp bounds how much is available at any time, not who gets it: a buyer
+  watching the chain, the team included, can keep buying what is released as
+  it is released.
+- **Nothing at the opening instant.** At `sale_start` the ramp has released
+  nothing; the first unit becomes buyable `ceil(sale_ramp_ms / for_sale)` ms
+  later (at most `sale_ramp_ms`), and a full capped purchase after
+  `max_buy_bps / 10_000` of the ramp.
 - **A sale can be designed not to sell.** A launcher can set `sale_start` late,
-  even after `close_after`; the unsold tokens then come back to the team at
+  even after `close_after`, and a deployment can choose a ramp that ends after
+  `close_after`; the unsold tokens then come back to the team at
   `close_after`, after its own lock has fully vested, which is no better for
-  the team than locking them. The verifier shows the opening and close times.
+  the team than locking them. The verifier shows the opening, ramp and close
+  times.
 - **Purchases after `close_after`.** Buying stays possible until the
   beneficiary closes the sale; such purchases still lock their proceeds for
   the full duration.

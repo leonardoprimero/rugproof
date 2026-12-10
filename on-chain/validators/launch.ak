@@ -27,18 +27,19 @@ use sale_types.{SaleDatum, bps_denominator}
 // at least `min_locked_bps` of the supply was locked for at least
 // `min_vesting_ms` when the token was created, and that the rest went to a
 // `sale` UTxO that raises at least `min_raise` if it sells out, opens no
-// sooner than `min_sale_delay_ms` after the launch, sells at most
-// `max_buy_bps` of its tokens per transaction, and locks the proceeds of every
-// purchase for the team for at least `min_vesting_ms` from that purchase.
+// sooner than `min_sale_delay_ms` after the launch, releases its tokens
+// linearly over `sale_ramp_ms` from its opening, sells at most `max_buy_bps` of
+// them per transaction, and locks the proceeds of every purchase for the team
+// for at least `min_vesting_ms` from that purchase.
 
 /// `settings_policy` / `settings_token_name` identify the launchpad's Settings
 /// instance (pause flag, fees and treasury). `vesting_hash` is the script hash
 /// of the contracts-library linear vesting validator, and `sale_hash` the
 /// script hash of the `sale` validator applied to that same `vesting_hash`.
-/// `min_locked_bps`, `min_vesting_ms`, `min_raise`, `min_sale_delay_ms` and
-/// `max_buy_bps` are the anti-rug floors; being parameters, they are part of
-/// the policy id and nobody can change them afterwards. `utxo_ref` makes the
-/// policy one-shot.
+/// `min_locked_bps`, `min_vesting_ms`, `min_raise`, `min_sale_delay_ms`,
+/// `max_buy_bps` and `sale_ramp_ms` are the anti-rug floors; being parameters,
+/// they are part of the policy id and nobody can change them afterwards.
+/// `utxo_ref` makes the policy one-shot.
 validator launch(
   settings_policy: PolicyId,
   settings_token_name: AssetName,
@@ -49,6 +50,7 @@ validator launch(
   min_raise: Int,
   min_sale_delay_ms: Int,
   max_buy_bps: Int,
+  sale_ramp_ms: Int,
   utxo_ref: OutputReference,
 ) {
   mint(_redeemer: Data, policy_id: PolicyId, tx: Transaction) {
@@ -78,6 +80,7 @@ validator launch(
       min_raise,
       min_sale_delay_ms,
       max_buy_bps,
+      sale_ramp_ms,
       valid_until,
       settings,
     }
@@ -90,9 +93,22 @@ validator launch(
     )
     and {
       !pause_protocol,
+      // The deployment's sale floors are not degenerate, whether or not this
+      // launch has a sale (a launchpad deployed otherwise launches nothing).
       // A purchase cap is a share of the sale: more than none, at most all.
       max_buy_bps >= 1,
       max_buy_bps <= bps_denominator,
+      // A sale opens strictly after its launch, so no purchase can share the
+      // launch's block, and selling out raises something.
+      min_sale_delay_ms > 0,
+      min_raise > 0,
+      // The ramp has a length, so it releases the sale gradually and its
+      // check never compares against zero.
+      sale_ramp_ms > 0,
+      // A treasury at the sale script would make every purchase's fee output a
+      // second output there, which the `sale` validator rejects: the sale
+      // would be frozen until it can be closed.
+      settings.treasury.payment_credential != Script(sale_hash),
       list.any(inputs, fn(input) { input.output_reference == utxo_ref }),
       supply > 0,
       // The supply goes to the team lock and, unless the lock takes all of
@@ -139,6 +155,7 @@ type LaunchContext {
   min_raise: Int,
   min_sale_delay_ms: Int,
   max_buy_bps: Int,
+  sale_ramp_ms: Int,
   valid_until: Int,
   settings: LaunchParams,
 }
@@ -229,10 +246,11 @@ fn team_lock(output: Output, ctx: LaunchContext) -> Option<TeamLock> {
 
 /// Is `output` the sale of exactly `rest` units of the launched token, at a
 /// price that raises at least `min_raise` if it sells out, opening no sooner
-/// than `min_sale_delay_ms` after the launch, capped at `max_buy_bps` per
-/// purchase, with the proceeds of every purchase vesting for the team `lock`'s
-/// beneficiary at least as long as the floor requires, closing only once the
-/// lock has fully vested, and with the fee and treasury the Settings state now?
+/// than `min_sale_delay_ms` after the launch, released over `sale_ramp_ms` and
+/// capped at `max_buy_bps` per purchase, with the proceeds of every purchase
+/// vesting for the team `lock`'s beneficiary at least as long as the floor
+/// requires, closing only once the lock has fully vested, and with the fee and
+/// treasury the Settings state now?
 fn is_sale(
   output: Output,
   rest: Int,
@@ -248,6 +266,7 @@ fn is_sale(
         min_raise,
         min_sale_delay_ms,
         max_buy_bps,
+        sale_ramp_ms,
         valid_until,
         settings,
         ..
@@ -284,6 +303,9 @@ fn is_sale(
             // least one unit can be bought per transaction.
             sale.max_buy_bps == max_buy_bps,
             sale.for_sale * sale.max_buy_bps >= bps_denominator,
+            // ...nor, in total, more than the elapsed share of the launchpad's
+            // release ramp, however many purchases chain in one block.
+            sale.sale_ramp_ms == sale_ramp_ms,
             sale.beneficiary == lock.beneficiary,
             // The proceeds of every purchase vest at least as long as the
             // team's own lock must (the `sale` validator starts each schedule
@@ -351,6 +373,9 @@ const test_min_sale_delay_ms = 3_600_000
 /// 1% of the sale per purchase.
 const test_max_buy_bps = 100
 
+/// The sale is released linearly over 7 days from its opening.
+const test_sale_ramp_ms = 604_800_000
+
 /// Upper bound of the launch transaction's validity range.
 const test_valid_until = 1_700_000_000_000
 
@@ -361,6 +386,7 @@ type Floors {
   min_raise: Int,
   min_sale_delay_ms: Int,
   max_buy_bps: Int,
+  sale_ramp_ms: Int,
 }
 
 fn floors() -> Floors {
@@ -370,6 +396,7 @@ fn floors() -> Floors {
     min_raise: test_min_raise,
     min_sale_delay_ms: test_min_sale_delay_ms,
     max_buy_bps: test_max_buy_bps,
+    sale_ramp_ms: test_sale_ramp_ms,
   }
 }
 
@@ -462,6 +489,7 @@ fn sale_datum() -> SaleDatum {
     price: test_price,
     for_sale: 800_000,
     max_buy_bps: test_max_buy_bps,
+    sale_ramp_ms: test_sale_ramp_ms,
     sale_start: test_valid_until + test_min_sale_delay_ms,
     beneficiary: team(),
     proceeds_duration: test_min_vesting_ms,
@@ -550,6 +578,7 @@ fn run_with(tx: Transaction, floors: Floors) -> Bool {
     floors.min_raise,
     floors.min_sale_delay_ms,
     floors.max_buy_bps,
+    floors.sale_ramp_ms,
     mock_output_reference(0),
     redeemer,
     test_policy_id,
@@ -806,7 +835,10 @@ test fail_launch_with_fee_tagged_for_another_launch() fail {
   run(launch_tx([minimal_lock(), sale(), fee]))
 }
 
-test success_launch_with_the_smallest_lock_at_zero_floors() {
+/// The lowest floors a launchpad can be deployed with: no share or duration
+/// floor for the lock, and the smallest positive raise floor, opening delay
+/// and ramp.
+test success_launch_with_the_smallest_lock_at_the_lowest_floors() {
   let lock = lock_output(
     test_vesting_hash,
     bundle(1),
@@ -819,7 +851,8 @@ test success_launch_with_the_smallest_lock_at_zero_floors() {
       ..sale_datum(),
       for_sale: test_supply - 1,
       max_buy_bps: bps_denominator,
-      sale_start: test_valid_until,
+      sale_ramp_ms: 1,
+      sale_start: test_valid_until + 1,
       proceeds_duration: 1,
       close_after: test_valid_until + 1,
     },
@@ -830,9 +863,10 @@ test success_launch_with_the_smallest_lock_at_zero_floors() {
     Floors {
       min_locked_bps: 0,
       min_vesting_ms: 0,
-      min_raise: 0,
-      min_sale_delay_ms: 0,
+      min_raise: 1,
+      min_sale_delay_ms: 1,
       max_buy_bps: bps_denominator,
+      sale_ramp_ms: 1,
     },
   )
 }
@@ -965,26 +999,30 @@ test fail_launch_with_sale_of_another_asset_name() fail {
   )
 }
 
-// Without a raise floor, so that only the price is wrong.
+// At the lowest raise floor (1 lovelace). Since the raise floor must be
+// positive, a price of zero or less also fails it: `price > 0` is kept as an
+// explicit guard.
 
 test fail_launch_with_zero_price() fail {
   run_with(
     launch_with_sale(SaleDatum { ..sale_datum(), price: 0 }),
-    Floors { ..floors(), min_raise: 0 },
+    Floors { ..floors(), min_raise: 1 },
   )
 }
 
 test fail_launch_with_negative_price() fail {
   run_with(
     launch_with_sale(SaleDatum { ..sale_datum(), price: -1 }),
-    Floors { ..floors(), min_raise: 0 },
+    Floors { ..floors(), min_raise: 1 },
   )
 }
 
-test success_launch_with_the_smallest_price_without_raise_floor() {
+/// The raise floor is the deployment's choice: at 1 lovelace, a price of 1 is
+/// accepted. The policy only rejects a floor of zero or less.
+test success_launch_with_the_smallest_price_at_the_lowest_raise_floor() {
   run_with(
     launch_with_sale(SaleDatum { ..sale_datum(), price: 1 }),
-    Floors { ..floors(), min_raise: 0 },
+    Floors { ..floors(), min_raise: 1 },
   )
 }
 
@@ -1287,4 +1325,176 @@ test fail_launch_with_sale_fee_above_100_percent() fail {
 test fail_launch_with_negative_sale_fee() fail {
   let tx = launch_with_sale(SaleDatum { ..sale_datum(), fee_bps: -1 })
   run(Transaction { ..tx, reference_inputs: [settings_with(False, -1)] })
+}
+
+// ---- Deployments that would undo the floors (round 2)
+
+/// The judges' exploit (JD-A-003 / JD-B-002): a launchpad deployed with a
+/// negative opening delay accepts a sale that opens before the launch's upper
+/// bound, so the team can chain a purchase into its own launch block again.
+test fail_launch_on_a_launchpad_with_a_negative_opening_delay() fail {
+  run_with(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), sale_start: test_valid_until - 20_000 },
+    ),
+    Floors { ..floors(), min_sale_delay_ms: -20_000 },
+  )
+}
+
+/// The judges' exploit (JD-A-003 / JD-B-002): a launchpad deployed without a
+/// raise floor accepts a dust price, and the team buys the rest for nothing.
+test fail_launch_with_a_dust_price_on_a_launchpad_without_raise_floor() fail {
+  run_with(
+    launch_with_sale(SaleDatum { ..sale_datum(), price: 1 }),
+    Floors { ..floors(), min_raise: 0 },
+  )
+}
+
+/// Live settings paying the launch and sale fees to `treasury`.
+fn settings_paying(treasury: Address) -> Input {
+  let current: Data = LaunchSettings {
+    params: LaunchParams {
+      pause_protocol: False,
+      launch_fee: test_launch_fee,
+      treasury,
+      sale_fee_bps: test_sale_fee_bps,
+    },
+  }
+  Input {
+    ..settings_input(False),
+    output: Output {
+      ..settings_input(False).output,
+      datum: InlineDatum(
+        SettingsDatum { current, next: None, next_apply: None },
+      ),
+    },
+  }
+}
+
+/// A launch under Settings whose treasury is `treasury`, paying its fee there.
+fn launch_paying(treasury: Address) -> Transaction {
+  let sale = sale_output_with(SaleDatum { ..sale_datum(), treasury }, 800_000)
+  let fee = Output { ..fee_output(), address: treasury }
+  Transaction {
+    ..launch_tx([minimal_lock(), sale, fee]),
+    reference_inputs: [settings_paying(treasury)],
+  }
+}
+
+/// The judges' exploit (JD-A-002): with the treasury at the sale script, the
+/// fee output of every purchase is a second output at the sale script, so no
+/// purchase can ever pass and the sale is frozen until `close_after`.
+test fail_launch_with_the_treasury_at_the_sale_script() fail {
+  run(launch_paying(address.from_script(test_sale_hash)))
+}
+
+/// A deployment with the shortest opening delay (1 ms) still launches.
+test success_launch_on_a_launchpad_with_the_shortest_opening_delay() {
+  run_with(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), sale_start: test_valid_until + 1 },
+    ),
+    Floors { ..floors(), min_sale_delay_ms: 1 },
+  )
+}
+
+test fail_launch_on_a_launchpad_without_opening_delay() fail {
+  run_with(
+    launch_with_sale(SaleDatum { ..sale_datum(), sale_start: test_valid_until }),
+    Floors { ..floors(), min_sale_delay_ms: 0 },
+  )
+}
+
+/// The floors are checked whatever the launch: a launchpad deployed without
+/// a raise floor launches nothing, even a token whose whole supply is locked.
+test fail_launch_locking_the_whole_supply_on_a_launchpad_without_raise_floor() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(test_supply),
+    test_supply,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run_with(launch_tx([lock, fee_output()]), Floors { ..floors(), min_raise: 0 })
+}
+
+/// A treasury at the sale script under a stake credential is still at the
+/// sale script.
+test fail_launch_with_the_treasury_at_the_staked_sale_script() fail {
+  run(
+    launch_paying(
+      address.from_script(test_sale_hash)
+        |> address.with_delegation_key(test_other_key),
+    ),
+  )
+}
+
+/// A treasury at another script, or staked with the sale script's hash, is
+/// fine.
+test success_launch_with_the_treasury_at_another_script() {
+  run(launch_paying(address.from_script(test_other_key)))
+}
+
+test success_launch_with_the_treasury_staked_with_the_sale_script() {
+  run(
+    launch_paying(
+      address.from_verification_key(test_treasury_key)
+        |> address.with_delegation_script(test_sale_hash),
+    ),
+  )
+}
+
+// ---- The release ramp
+
+/// A launch whose sale datum and launchpad both have the ramp `ramp`.
+fn launch_with_ramp(ramp: Int) -> Bool {
+  run_with(
+    launch_with_sale(SaleDatum { ..sale_datum(), sale_ramp_ms: ramp }),
+    Floors { ..floors(), sale_ramp_ms: ramp },
+  )
+}
+
+test success_launch_with_the_shortest_ramp() {
+  launch_with_ramp(1)
+}
+
+/// Without a ramp, the sale could sell out in one block again.
+test fail_launch_without_ramp() fail {
+  launch_with_ramp(0)
+}
+
+test fail_launch_with_a_negative_ramp() fail {
+  launch_with_ramp(-1)
+}
+
+test fail_launch_with_sale_ramp_shorter_than_the_launchpads() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), sale_ramp_ms: test_sale_ramp_ms - 1 },
+    ),
+  )
+}
+
+test fail_launch_with_sale_ramp_longer_than_the_launchpads() fail {
+  run(
+    launch_with_sale(
+      SaleDatum { ..sale_datum(), sale_ramp_ms: test_sale_ramp_ms + 1 },
+    ),
+  )
+}
+
+/// A launchpad deployed without a ramp launches nothing, even a token whose
+/// whole supply is locked.
+test fail_launch_locking_the_whole_supply_on_a_launchpad_without_ramp() fail {
+  let lock = lock_output(
+    test_vesting_hash,
+    bundle(test_supply),
+    test_supply,
+    test_valid_until,
+    test_valid_until + test_min_vesting_ms,
+  )
+  run_with(
+    launch_tx([lock, fee_output()]),
+    Floors { ..floors(), sale_ramp_ms: 0 },
+  )
 }

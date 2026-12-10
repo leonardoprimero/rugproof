@@ -31,6 +31,11 @@ pub type SaleDatum {
   /// Largest purchase per transaction, in basis points of `for_sale`. The
   /// launchpad's `max_buy_bps`, copied at launch.
   max_buy_bps: Int,
+  /// The sale is released linearly over this many milliseconds from
+  /// `sale_start`: at any time, at most the elapsed share of `for_sale` can
+  /// have been sold in total, and all of it once the ramp has elapsed. The
+  /// launchpad's `sale_ramp_ms`, copied at launch. Always positive.
+  sale_ramp_ms: Int,
   /// No purchase before this time (POSIX milliseconds). At least the
   /// launchpad's `min_sale_delay_ms` after the launch.
   sale_start: Int,

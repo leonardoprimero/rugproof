@@ -16,7 +16,8 @@ use sale_types.{
 
 // The rugproof public sale: the part of a launched token's supply that the team
 // does not lock is sold from one script UTxO at a fixed price, from a public
-// opening time on, in capped purchases. The ada buyers pay never reaches the
+// opening time on, released linearly over a ramp, in capped purchases. The
+// ada buyers pay never reaches the
 // team directly: every purchase locks it in the contracts-library linear
 // vesting contract, for the team, for the full proceeds duration counted from
 // the purchase. Nobody, including the launchpad's admin, can change a sale.
@@ -70,6 +71,11 @@ fn validate_buy(
     terms.asset_name,
   )
   let cost = amount * terms.price
+  // Units sold since the launch once this purchase is made: what was put up
+  // for sale less what the continuation keeps.
+  let sold_after = terms.for_sale - ( remaining - amount )
+  // Time since the opening, at the earliest the purchase can be included.
+  let elapsed = now_from - terms.sale_start
   // The sale state is stored once, inline, and never changes.
   expect InlineDatum(_) = own_input.datum
   // One sale UTxO per transaction, whatever its stake credential. A second
@@ -85,6 +91,12 @@ fn validate_buy(
     // The sale is open: the transaction cannot be included before
     // `sale_start`.
     now_from >= terms.sale_start,
+    // Released so far: whatever the number of purchases (they can chain in
+    // one block), at most the elapsed share of the ramp has been sold in
+    // total, counting this purchase. `now_from` is the buyer's choice, but
+    // the transaction cannot be included before it. Without division:
+    // sold_after / for_sale <= elapsed / sale_ramp_ms.
+    sold_after * terms.sale_ramp_ms <= terms.for_sale * elapsed,
     // At most `max_buy_bps` of what was put up for sale, per transaction.
     amount * bps_denominator <= terms.for_sale * terms.max_buy_bps,
     // The continuation is the same sale: same full address (payment and stake
@@ -268,17 +280,24 @@ const test_foreign_policy =
 /// When the sale opens: one hour after a launch valid until 1_700_000_000_000.
 const test_sale_start = 1_700_003_600_000
 
+/// The sale is released linearly over 7 days from its opening: 800_000 units
+/// over 604_800_000 ms, one unit every 756 ms, a capped purchase (1%) every
+/// 6_048_000 ms.
+const test_sale_ramp_ms = 604_800_000
+
 /// 180 days.
 const test_proceeds_duration = 15_552_000_000
 
 /// When the sale may be closed: when a 180-day team lock from the launch ends.
 const test_close_after = 1_715_552_000_000
 
-/// The default purchase's validity range: from a minute after the opening,
-/// for ten minutes.
-const test_buy_from = 1_700_003_660_000
+/// The default purchase's validity range: from a minute after the ramp has
+/// released the whole sale (`test_sale_start + test_sale_ramp_ms + 60_000`),
+/// for ten minutes, so the rules other than the ramp are tested on their own.
+/// The ramp has its own tests below.
+const test_buy_from = 1_700_608_460_000
 
-const test_buy_to = 1_700_004_260_000
+const test_buy_to = 1_700_609_060_000
 
 /// Units put up for sale at launch.
 const test_for_sale = 800_000
@@ -318,6 +337,7 @@ fn sale_datum() -> SaleDatum {
     price: test_price,
     for_sale: test_for_sale,
     max_buy_bps: test_max_buy_bps,
+    sale_ramp_ms: test_sale_ramp_ms,
     sale_start: test_sale_start,
     beneficiary: team(),
     proceeds_duration: test_proceeds_duration,
@@ -792,11 +812,46 @@ test fail_buy_before_the_sale_opens() fail {
   )
 }
 
-test success_buy_as_the_sale_opens() {
+/// At the opening itself the ramp has released nothing yet: the first unit
+/// can be bought once `sale_ramp_ms / for_sale` has elapsed (see "the release
+/// ramp" below).
+test fail_buy_as_the_sale_opens() fail {
   buy_during(
     interval.between(test_sale_start, test_sale_start + 600_000),
     test_sale_start + 600_000,
   )
+}
+
+/// A purchase from a UTxO at the sale script holding `held` units under the
+/// genuine datum, valid from `from` for ten minutes. Anyone can create such a
+/// copy; it sells only the tokens its creator put in it (JD-A-003).
+fn buy_from_a_copy(held: Int, from: Int) -> Bool {
+  let to = from + 600_000
+  let cost = test_amount * test_price
+  let input = sale_input_holding(sale_address(), sale_datum(), held)
+  let cont = Output {
+    ..continuation(0),
+    value: sale_value(held - test_amount, test_sale_lovelace),
+  }
+  let tx = Transaction {
+    ..buy_tx(
+      [buyer_input(), input],
+      [cont, proceeds_output(proceeds_datum_from(cost, to), cost), fee()],
+    ),
+    validity_range: interval.between(from, to),
+  }
+  buy(test_amount, tx)
+}
+
+/// A copy holding more than `for_sale` units is never "sold" in the ramp's
+/// sense, so only the opening rule stops it before `sale_start`...
+test fail_buy_from_a_copy_before_the_sale_opens() fail {
+  buy_from_a_copy(test_for_sale + 10_000, test_sale_start - 1)
+}
+
+/// ...and from `sale_start` on it sells its creator's extra units.
+test success_buy_from_a_copy_as_the_sale_opens() {
+  buy_from_a_copy(test_for_sale + 10_000, test_sale_start)
 }
 
 test fail_buy_without_a_lower_bound() fail {
@@ -874,6 +929,170 @@ test success_buy_the_whole_sale_without_cap() {
     [cont, proceeds(test_remaining), fee_output(12_000_000)],
   )
   run_with(datum, Buy { amount: test_remaining }, tx)
+}
+
+// ---- Buy: the release ramp (round 2, JD-A-001 / JD-B-001)
+
+/// A capped purchase from a sale holding `remaining`, valid from `from` for 20
+/// seconds, with its proceeds starting when that window ends.
+fn capped_buy_from(remaining: Int, from: Int) -> Bool {
+  let to = from + 20_000
+  let cost = test_cap * test_price
+  let input = sale_input_holding(sale_address(), sale_datum(), remaining)
+  let cont = Output {
+    ..continuation(0),
+    value: sale_value(remaining - test_cap, test_sale_lovelace),
+  }
+  let tx = Transaction {
+    ..buy_tx(
+      [buyer_input(), input],
+      [
+        cont,
+        proceeds_output(proceeds_datum_from(cost, to), cost),
+        // 1% of 12_000_000.
+        fee_output(120_000),
+      ],
+    ),
+    validity_range: interval.between(from, to),
+  }
+  buy(test_cap, tx)
+}
+
+/// The judges' second-round exploit: purchases chain inside one block, each
+/// spending the previous one's continuation, so 100 capped purchases 20
+/// seconds after the opening sell the whole sale out before the public can
+/// react.
+test fail_sell_out_with_100_chained_capped_buys_right_after_opening() fail {
+  list.all(
+    list.range(0, 99),
+    fn(k) {
+      capped_buy_from(test_for_sale - k * test_cap, test_sale_start + 20_000)
+    },
+  )
+}
+
+/// A purchase of `amount` from a sale under `datum` holding `remaining`, valid
+/// from `from` for ten minutes, with matching proceeds and fee.
+fn buy_released(
+  datum: SaleDatum,
+  remaining: Int,
+  amount: Int,
+  from: Int,
+) -> Bool {
+  let to = from + 600_000
+  let cost = amount * datum.price
+  // The fee rounded up.
+  let fee = ( cost * datum.fee_bps + bps_denominator - 1 ) / bps_denominator
+  let input = sale_input_holding(sale_address(), datum, remaining)
+  let cont = Output {
+    address: sale_address(),
+    value: sale_value(remaining - amount, test_sale_lovelace),
+    datum: InlineDatum(datum),
+    reference_script: None,
+  }
+  let tx = Transaction {
+    ..buy_tx(
+      [buyer_input(), input],
+      [
+        cont,
+        proceeds_output(proceeds_datum_from(cost, to), cost),
+        fee_output(fee),
+      ],
+    ),
+    validity_range: interval.between(from, to),
+  }
+  run_with(datum, Buy { amount }, tx)
+}
+
+/// `amount` units of the default sale, `elapsed` ms after its opening, when
+/// `sold` units have already been sold.
+fn buy_after(elapsed: Int, sold: Int, amount: Int) -> Bool {
+  buy_released(
+    sale_datum(),
+    test_for_sale - sold,
+    amount,
+    test_sale_start + elapsed,
+  )
+}
+
+/// 20 seconds after the opening, the ramp has released
+/// 800_000 * 20_000 / 604_800_000 = 26.4 units: 26 can be bought...
+test success_buy_what_20_seconds_have_released() {
+  buy_after(20_000, 0, 26)
+}
+
+/// ...27 cannot...
+test fail_buy_more_than_20_seconds_have_released() fail {
+  buy_after(20_000, 0, 27)
+}
+
+/// ...and once 26 are sold, not even one more in the same block.
+test fail_chain_one_more_unit_than_20_seconds_have_released() fail {
+  buy_after(20_000, 26, 1)
+}
+
+/// The first unit is released `sale_ramp_ms / for_sale` = 756 ms after the
+/// opening...
+test success_buy_the_first_unit_as_soon_as_it_is_released() {
+  buy_after(756, 0, 1)
+}
+
+/// ...not a millisecond earlier.
+test fail_buy_the_first_unit_before_it_is_released() fail {
+  buy_after(755, 0, 1)
+}
+
+/// A capped purchase (8_000 units, 1%) is released after 1% of the ramp,
+/// 6_048_000 ms...
+test success_buy_the_cap_as_soon_as_it_is_released() {
+  buy_after(6_048_000, 0, test_cap)
+}
+
+/// ...not a millisecond earlier.
+test fail_buy_the_cap_before_it_is_released() fail {
+  buy_after(6_047_999, 0, test_cap)
+}
+
+/// The ramp bounds the total sold, not each purchase: after 2% of the ramp
+/// (16_000 units released), a second capped purchase is accepted after a first
+/// one...
+test success_chain_purchases_up_to_what_is_released() {
+  buy_after(12_096_000, test_cap, test_cap)
+}
+
+/// ...but not when one more unit has already been sold.
+test fail_chain_purchases_beyond_what_is_released() fail {
+  buy_after(12_096_000, test_cap + 1, test_cap)
+}
+
+/// Without a cap, the whole sale can be bought once the ramp has elapsed...
+test success_buy_the_whole_sale_when_the_ramp_ends() {
+  let datum = SaleDatum { ..sale_datum(), max_buy_bps: bps_denominator }
+  buy_released(
+    datum,
+    test_for_sale,
+    test_for_sale,
+    test_sale_start + test_sale_ramp_ms,
+  )
+}
+
+/// ...not a millisecond earlier, even the last unit.
+test fail_buy_the_last_unit_before_the_ramp_ends() fail {
+  buy_after(test_sale_ramp_ms - 1, test_for_sale - 1, 1)
+}
+
+/// The largest supply the ledger allows (2^63 - 1 units for sale) releases
+/// its first unit a millisecond after the opening: integers are unbounded, so
+/// the products cannot overflow.
+test success_buy_from_the_largest_sale_a_millisecond_after_opening() {
+  let datum = SaleDatum { ..sale_datum(), for_sale: 9_223_372_036_854_775_807 }
+  buy_released(datum, datum.for_sale, 1, test_sale_start + 1)
+}
+
+/// At the opening itself, even the largest sale has released nothing.
+test fail_buy_from_the_largest_sale_at_the_opening() fail {
+  let datum = SaleDatum { ..sale_datum(), for_sale: 9_223_372_036_854_775_807 }
+  buy_released(datum, datum.for_sale, 1, test_sale_start)
 }
 
 // ---- Buy: the proceeds
