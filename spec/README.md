@@ -21,5 +21,8 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
+- [`launch.md`](launch.md): the launch protocol: a token can only be minted if
+  the team's share is locked in the linear vesting contract in the same
+  transaction.
 - [`giftcard.md`](giftcard.md): the gift-card example protocol shipped with the
   generated project. Replace it with your own protocol's spec.
