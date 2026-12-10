@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>rugproof — Cardano DevX Hackathon, December 2026</title>
+<link rel="stylesheet" href="deck.css">
+</head>
+<body>
+
+<!-- 1. Title -->
+<section class="slide title">
+  <div class="rule-bar"></div>
+  <h1>rugproof</h1>
+  <p class="promise">A Cardano token launchpad where the team gets no free tokens, and anyone can check it from the chain.</p>
+  <p class="url">leonardoprimero.github.io/rugproof</p>
+  <p class="byline">Leonardo Caliva · Cardano DevX Hackathon · December 2026 · live on preprod</p>
+</section>
+
+<!-- 2. The problem -->
+<section class="slide">
+  <p class="kicker">The problem</p>
+  <h2>Most new tokens are launched by people who can walk away with the money the next morning.</h2>
+  <div class="grid-3" style="margin-top: 18px;">
+    <div class="stat">
+      <div class="num">98.6%</div>
+      <div class="what">of about 7 million tokens launched on one large Solana launchpad showed rug-pull or pump-and-dump behaviour [1]</div>
+    </div>
+    <div class="stat">
+      <div class="num">97,000</div>
+      <div class="what">of those tokens kept at least USD 1,000 of liquidity [1]</div>
+    </div>
+    <div class="stat">
+      <div class="num">USD 17 B</div>
+      <div class="what">estimated stolen in crypto scams and fraud in 2025 [2]</div>
+    </div>
+  </div>
+  <p class="lead" style="margin-top: 44px;">The people who lose are rarely traders. They are students and first-time buyers who trusted someone presenting as an expert.</p>
+  <p class="sources">[1] Solidus Labs study, May 2025, reported by CoinDesk, 7 May 2025. [2] Chainalysis, 2026 Crypto Crime Report: Scams, 13 Jan 2026. Full references in pitch/rugproof-pitch.pdf.</p>
+</section>
+
+<!-- 3. Why current answers fail -->
+<section class="slide">
+  <p class="kicker">Why current answers fail</p>
+  <h2>What buyers are offered today are claims they cannot check.</h2>
+  <div class="grid-3" style="margin-top: 8px;">
+    <div class="card">
+      <h3>A badge on a website</h3>
+      <p>"Liquidity locked." The lock was set up after the token existed, by a service the buyer has to trust.</p>
+    </div>
+    <div class="card">
+      <h3>A PDF audit</h3>
+      <p>It reviews code. It says nothing about what the team will do with its own tokens tomorrow.</p>
+    </div>
+    <div class="card">
+      <h3>"Our tokens are vested"</h3>
+      <p>A promise. Nothing on-chain ties the token to it, and presale platforms hand the raise to the team.</p>
+    </div>
+  </div>
+  <p class="lead" style="margin-top: 48px;">All three come <span class="accent"><b>after</b></span> the token exists. None of them can be checked by the person putting money in.</p>
+</section>
+
+<!-- 4. The rule -->
+<section class="slide centered">
+  <p class="kicker">The rule</p>
+  <blockquote class="rule">A token cannot be created unless, in the same transaction, the team's share is locked and every other token is put on a public sale.</blockquote>
+  <div class="facts">
+    <div class="fact"><b>0 free tokens</b><span>for the team at launch. The supply is minted once and can never grow.</span></div>
+    <div class="fact"><b>The raise vests too</b><span>The ADA every buyer pays is locked for the team, released over months.</span></div>
+    <div class="fact"><b>Floors in the policy id</b><span>Minimum lock, vesting, raise, delay, cap and ramp. Nobody can lower them: not the team, not us.</span></div>
+  </div>
+</section>
+
+<!-- 5. How a launch works -->
+<section class="slide">
+  <p class="kicker">How a launch works</p>
+  <h2>One mint transaction. Every output is checked by the <span class="mono">launch</span> policy.</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 1136 410" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'Segoe UI', Roboto, Arial, sans-serif" role="img" aria-label="Launch transaction diagram">
+      <defs>
+        <marker id="arrL" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#15191f"/>
+        </marker>
+      </defs>
+      <!-- inputs -->
+      <rect x="1" y="20" width="250" height="150" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="20" y="56" font-size="20" font-weight="700" fill="#15191f">Launcher's wallet</text>
+      <text x="20" y="90" font-size="17" fill="#5a6270">Spends one chosen UTxO,</text>
+      <text x="20" y="114" font-size="17" fill="#5a6270">so the policy mints once.</text>
+      <text x="20" y="146" font-size="17" fill="#5a6270">Pays the launch fee.</text>
+
+      <rect x="1" y="220" width="250" height="150" rx="10" fill="#fff" stroke="#5a6270" stroke-width="1.5" stroke-dasharray="6 5"/>
+      <text x="20" y="256" font-size="20" font-weight="700" fill="#15191f">Settings UTxO</text>
+      <text x="20" y="284" font-size="17" font-weight="600" fill="#0d7a58">ContractsLibrary</text>
+      <text x="20" y="316" font-size="17" fill="#5a6270">Read only: launch fee,</text>
+      <text x="20" y="340" font-size="17" fill="#5a6270">sale fee, treasury, pause.</text>
+
+      <line x1="252" y1="95" x2="316" y2="95" stroke="#15191f" stroke-width="2" marker-end="url(#arrL)"/>
+      <line x1="252" y1="295" x2="316" y2="295" stroke="#5a6270" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrL)"/>
+
+      <!-- transaction -->
+      <rect x="320" y="20" width="300" height="350" rx="12" fill="#fff" stroke="#0d7a58" stroke-width="3"/>
+      <text x="470" y="60" font-size="22" font-weight="700" fill="#15191f" text-anchor="middle">One mint transaction</text>
+      <text x="470" y="90" font-size="17" font-weight="600" fill="#0d7a58" text-anchor="middle">launch policy (rugproof)</text>
+      <text x="470" y="140" font-size="18" fill="#15191f" text-anchor="middle">Mints the whole supply,</text>
+      <text x="470" y="164" font-size="18" fill="#15191f" text-anchor="middle">once.</text>
+      <text x="470" y="206" font-size="18" fill="#15191f" text-anchor="middle">Checks every output</text>
+      <text x="470" y="230" font-size="18" fill="#15191f" text-anchor="middle">that receives the token.</text>
+      <line x1="350" y1="264" x2="590" y2="264" stroke="#d9dde2" stroke-width="1.5"/>
+      <text x="470" y="302" font-size="18" font-weight="700" fill="#15191f" text-anchor="middle">If one rule fails,</text>
+      <text x="470" y="328" font-size="18" font-weight="700" fill="#15191f" text-anchor="middle">the token never exists.</text>
+
+      <!-- outputs -->
+      <line x1="620" y1="64" x2="696" y2="64" stroke="#15191f" stroke-width="2" marker-end="url(#arrL)"/>
+      <line x1="620" y1="214" x2="696" y2="214" stroke="#15191f" stroke-width="2" marker-end="url(#arrL)"/>
+      <line x1="620" y1="350" x2="696" y2="350" stroke="#15191f" stroke-width="2" marker-end="url(#arrL)"/>
+
+      <rect x="700" y="1" width="434" height="128" rx="10" fill="#e6f2ec" stroke="#0d7a58" stroke-width="2"/>
+      <text x="720" y="36" font-size="21" font-weight="700" fill="#0d7a58">Team lock</text>
+      <text x="720" y="64" font-size="17" fill="#15191f">ContractsLibrary linear vesting</text>
+      <text x="720" y="90" font-size="17" fill="#15191f">At least 20% of the supply,</text>
+      <text x="720" y="114" font-size="17" fill="#15191f">released over at least 180 days from launch</text>
+
+      <rect x="700" y="150" width="434" height="128" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="720" y="185" font-size="21" font-weight="700" fill="#15191f">Public sale: every other token</text>
+      <text x="720" y="213" font-size="17" fill="#15191f">rugproof sale validator, fixed price</text>
+      <text x="720" y="239" font-size="17" fill="#15191f">Opens at least 10 minutes after launch,</text>
+      <text x="720" y="263" font-size="17" fill="#15191f">3-day release ramp, at most 5% per purchase</text>
+
+      <rect x="700" y="300" width="434" height="100" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="720" y="334" font-size="21" font-weight="700" fill="#15191f">Launch fee</text>
+      <text x="720" y="362" font-size="17" fill="#15191f">25 ADA on preprod, to the treasury,</text>
+      <text x="720" y="386" font-size="17" fill="#15191f">tagged with the new token's policy id</text>
+    </svg>
+  </div>
+  <p class="below-diagram">Nothing else may receive the token. Free tokens for the team at launch: <b>0</b>. (Floors shown are the preprod deployment's.)</p>
+</section>
+
+<!-- 6. How a purchase works -->
+<section class="slide">
+  <p class="kicker">How a purchase works</p>
+  <h2>The buyer gets tokens. The team gets ADA it can only take out over 180 days.</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 1136 410" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'Segoe UI', Roboto, Arial, sans-serif" role="img" aria-label="Purchase transaction diagram">
+      <defs>
+        <marker id="arrP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#15191f"/>
+        </marker>
+      </defs>
+      <!-- inputs -->
+      <rect x="1" y="20" width="250" height="150" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="20" y="56" font-size="20" font-weight="700" fill="#15191f">Sale UTxO</text>
+      <text x="20" y="84" font-size="17" font-weight="600" fill="#0d7a58">rugproof sale validator</text>
+      <text x="20" y="116" font-size="17" fill="#5a6270">The tokens still for sale;</text>
+      <text x="20" y="140" font-size="17" fill="#5a6270">terms fixed at launch.</text>
+
+      <rect x="1" y="220" width="250" height="150" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="20" y="256" font-size="20" font-weight="700" fill="#15191f">Buyer's wallet</text>
+      <text x="20" y="290" font-size="17" fill="#5a6270">Any CIP-30 wallet.</text>
+      <text x="20" y="314" font-size="17" fill="#5a6270">ADA for the price,</text>
+      <text x="20" y="338" font-size="17" fill="#5a6270">plus the 1% fee.</text>
+
+      <line x1="252" y1="95" x2="316" y2="95" stroke="#15191f" stroke-width="2" marker-end="url(#arrP)"/>
+      <line x1="252" y1="295" x2="316" y2="295" stroke="#15191f" stroke-width="2" marker-end="url(#arrP)"/>
+
+      <!-- transaction -->
+      <rect x="320" y="20" width="300" height="350" rx="12" fill="#fff" stroke="#0d7a58" stroke-width="3"/>
+      <text x="470" y="60" font-size="22" font-weight="700" fill="#15191f" text-anchor="middle">Buy transaction</text>
+      <text x="470" y="90" font-size="17" font-weight="600" fill="#0d7a58" text-anchor="middle">the sale validator checks</text>
+      <text x="344" y="138" font-size="18" fill="#15191f">· after the opening time</text>
+      <text x="344" y="174" font-size="18" fill="#15191f">· at most 5% of the sale</text>
+      <text x="344" y="210" font-size="18" fill="#15191f">· total sold within what the</text>
+      <text x="358" y="234" font-size="18" fill="#15191f">ramp has released so far</text>
+      <text x="344" y="270" font-size="18" fill="#15191f">· exactly one sale input</text>
+      <text x="344" y="306" font-size="18" fill="#15191f">· price locked, fee paid</text>
+      <text x="344" y="342" font-size="18" fill="#15191f">· same terms carried on</text>
+
+      <!-- outputs -->
+      <line x1="620" y1="42" x2="696" y2="42" stroke="#15191f" stroke-width="2" marker-end="url(#arrP)"/>
+      <line x1="620" y1="135" x2="696" y2="135" stroke="#15191f" stroke-width="2" marker-end="url(#arrP)"/>
+      <line x1="620" y1="241" x2="696" y2="241" stroke="#15191f" stroke-width="2" marker-end="url(#arrP)"/>
+      <line x1="620" y1="354" x2="696" y2="354" stroke="#15191f" stroke-width="2" marker-end="url(#arrP)"/>
+
+      <rect x="700" y="1" width="434" height="84" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="720" y="34" font-size="20" font-weight="700" fill="#15191f">Sale continues</text>
+      <text x="720" y="62" font-size="17" fill="#15191f">Same address and terms, minus the tokens sold</text>
+
+      <rect x="700" y="100" width="434" height="70" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="720" y="131" font-size="20" font-weight="700" fill="#15191f">Buyer</text>
+      <text x="800" y="131" font-size="17" fill="#15191f">receives the tokens bought</text>
+
+      <rect x="700" y="186" width="434" height="110" rx="10" fill="#e6f2ec" stroke="#0d7a58" stroke-width="2"/>
+      <text x="720" y="219" font-size="20" font-weight="700" fill="#0d7a58">Proceeds lock: the price, in ADA</text>
+      <text x="720" y="247" font-size="17" fill="#15191f">ContractsLibrary linear vesting, for the team,</text>
+      <text x="720" y="271" font-size="17" fill="#15191f">released over 180 days from this purchase</text>
+
+      <rect x="700" y="312" width="434" height="84" rx="10" fill="#fff" stroke="#15191f" stroke-width="1.5"/>
+      <text x="720" y="345" font-size="20" font-weight="700" fill="#15191f">Fee</text>
+      <text x="720" y="373" font-size="17" fill="#15191f">1% of the price, paid on top, to the treasury</text>
+    </svg>
+  </div>
+  <p class="below-diagram">On preprod, 10 Dec 2026: 2,000 RUGPROOF at 0.002 ADA each. 4 ADA locked for the team until 8 Jun 2027; the fee paid on top.</p>
+</section>
+
+<!-- 7. The verifier -->
+<section class="slide">
+  <div class="split" style="grid-template-columns: 1fr 548px;">
+    <div>
+      <p class="kicker">The verifier</p>
+      <h2>Paste a policy id. Get a yes or a no, from the chain alone.</h2>
+      <ul class="points compact">
+        <li>It takes the transaction that minted the token and recomputes the policy id from the launchpad's parameters and each input. Only a match passes.</li>
+        <li>No registry and no metadata to trust, so a fake "rugproof" token cannot pass.</li>
+        <li>Then it reads the lock: how much, until when, how much has vested, and the floors the token was launched under.</li>
+        <li>No wallet needed.</li>
+      </ul>
+    </div>
+    <div>
+      <img class="shot" src="img/verify-verdict.png" alt="Verify view: verdict, the launchpad's rules and the team lock for the demo token" style="height: 600px; width: auto;">
+    </div>
+  </div>
+</section>
+
+<!-- 8. Buying, in public -->
+<section class="slide">
+  <div class="split" style="grid-template-columns: 1fr 556px;">
+    <div>
+      <p class="kicker">The public sale</p>
+      <h2 style="font-size: 36px; margin-bottom: 20px;">Every purchase is public. The verifier lists every buyer.</h2>
+      <img class="shot" src="img/buy.png" alt="Buy view: the demo token's sale, released amount and the most one purchase can take now" style="width: 100%; height: auto;">
+      <p class="shot-caption">Buy view. The sale is found by following each purchase from the launch, so a copy is never offered.</p>
+      <ul class="points compact" style="margin-top: 18px;">
+        <li>The second buyer is the team's own wallet, from a test: public price, its ADA locked for itself for 180 days. Visible, not prevented.</li>
+      </ul>
+    </div>
+    <div>
+      <img class="shot" src="img/verify-sale.png" alt="Verify view: public sale terms, ramp, cap and the buyers table" style="height: 600px; width: auto;">
+    </div>
+  </div>
+</section>
+
+<!-- 9. Security -->
+<section class="slide">
+  <p class="kicker">Security</p>
+  <h2>Attacked before shipping: three review rounds, every finding fixed and pinned by a test.</h2>
+  <div style="display: grid; grid-template-columns: 1fr 250px; gap: 40px; align-items: start;">
+    <table>
+      <thead><tr><th>Finding (proven)</th><th>Fix</th><th class="num">Tests</th></tr></thead>
+      <tbody>
+        <tr><td>Dust price, then the team buys the whole sale in the launch block</td><td>Minimum raise, opening delay, cap per purchase</td><td class="num">4</td></tr>
+        <tr><td>A late purchase's ADA vested on the launch schedule</td><td>Each purchase vests 180 days from itself</td><td class="num">1</td></tr>
+        <tr><td>Capped purchases chained inside one block</td><td>Linear release ramp on the total sold</td><td class="num">2</td></tr>
+        <tr><td>Treasury at the sale script froze every purchase</td><td>Such a launch is refused</td><td class="num">1</td></tr>
+        <tr><td>Degenerate floors reopened the attacks</td><td>Policy rejects them; CLI refuses weak floors</td><td class="num">3</td></tr>
+      </tbody>
+    </table>
+    <div class="side-stats">
+      <div class="stat"><div class="num">187</div><div class="what">on-chain tests (Aiken): launch 93, sale 94</div></div>
+      <div class="stat"><div class="num">186</div><div class="what">off-chain tests, including an end-to-end run on a Yaci devnet</div></div>
+      <div class="stat"><div class="num">25 / 26</div><div class="what">mutants killed in the final fix round; the survivor is equivalent</div></div>
+    </div>
+  </div>
+  <p class="small" style="margin-top: 18px; max-width: 1100px;">Each round: two reviewers working separately, each finding proven by a test the old code accepted. No path found to steal or freeze funds, bypass a fee, redirect proceeds or satisfy one purchase twice. This is not an audit.</p>
+</section>
+
+<!-- 10. Limits -->
+<section class="slide">
+  <p class="kicker">Honest limits</p>
+  <h2>What rugproof does not promise.</h2>
+  <div class="grid-2" style="gap: 28px;">
+    <div class="card">
+      <h3>The team can still buy, through other wallets</h3>
+      <p>At the public price, after the opening delay, no faster than the ramp, with that money locked for itself, in public. Nothing on-chain can tell who a buyer is.</p>
+    </div>
+    <div class="card">
+      <h3>One sale UTxO per token</h3>
+      <p>Concurrent buyers contend for it. The one who loses the race rebuilds the transaction and signs again.</p>
+    </div>
+    <div class="card">
+      <h3>Only as strong as the floors</h3>
+      <p>They are immutable, part of every policy id, and shown by the verifier. A launchpad with weak floors has different policy ids.</p>
+    </div>
+    <div class="card">
+      <h3>Not audited, and not a seal of quality</h3>
+      <p>Neither rugproof nor the pre-release ContractsLibrary is audited yet. Rugproof checks the lock and the sale; it does not vouch for a project.</p>
+    </div>
+  </div>
+</section>
+
+<!-- 11. Tools -->
+<section class="slide">
+  <p class="kicker">Designated tools</p>
+  <h2>Generated by cardano-init. Built on ContractsLibrary, unmodified.</h2>
+  <div class="grid-2" style="gap: 32px;">
+    <div class="card">
+      <h3>cardano-init <span class="muted" style="font-weight: 500; font-size: 18px;">--contracts-library</span></h3>
+      <ul class="points compact" style="margin-top: 14px;">
+        <li>First commit is the generated scaffold: Aiken, MeshJS, Yaci DevKit.</li>
+        <li>On-chain writes <span class="mono">blueprint/plutus.json</span>; off-chain and the app read only that.</li>
+        <li><span class="mono">just build</span> and <span class="mono">just test</span>, including a devnet end-to-end test.</li>
+        <li>The <span class="mono">.env</span> seam connects the devnet; nothing hand-wired.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>ContractsLibrary <span class="muted" style="font-weight: 500; font-size: 18px;">used as published</span></h3>
+      <ul class="points compact" style="margin-top: 14px;">
+        <li><b>Linear vesting</b> holds every team lock and every purchase's ADA.</li>
+        <li><b>Settings</b> holds the fees, the treasury and the pause flag.</li>
+        <li><b>Authorization</b> decides who may close a sale.</li>
+        <li>Its datum types on-chain; its precompiled validators and lock, claim and Settings builders off-chain.</li>
+      </ul>
+    </div>
+  </div>
+  <p class="lead" style="margin-top: 26px; font-size: 22px;">We wrote two validators: the <span class="mono">launch</span> policy and the <span class="mono">sale</span>. Everything after the scaffold commit was built during the hackathon.</p>
+</section>
+
+<!-- 12. Live on preprod -->
+<section class="slide">
+  <p class="kicker">Live on preprod</p>
+  <h2>Deployed on 10 December 2026, with a demo token on sale.</h2>
+  <table class="ids">
+    <tbody>
+      <tr><td>Hosted app</td><td>leonardoprimero.github.io/rugproof</td></tr>
+      <tr><td>Demo token RUGPROOF, policy id</td><td class="mono">0e0827586d260a762456a5eb82ec8536e67388a3777feb1964040eb2</td></tr>
+      <tr><td>Demo launch transaction</td><td class="mono">9a07b7a9eed633a876c37dcec4e3c595f91b2fa263c4811b2eca758cd9a97ccc</td></tr>
+      <tr><td>Sale validator address</td><td class="mono">addr_test1wrlymkgqsc62nrqfksq8fwxmmxjvgzc82sr2lrmkqsyfg8cdvgyw3</td></tr>
+      <tr><td>Linear vesting address (ContractsLibrary)</td><td class="mono">addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq</td></tr>
+      <tr><td>Settings NFT policy id (ContractsLibrary)</td><td class="mono">2fc5b1e112b1903100368aa3d5e5cbe432fc22e17bd380a85d29216e</td></tr>
+    </tbody>
+  </table>
+  <div class="strip">
+    <div><b>1,000,000</b>RUGPROOF minted once</div>
+    <div><b>200,000</b>locked for the team, 180 days</div>
+    <div><b>800,000</b>on public sale at 0.002 ADA</div>
+    <div><b>2,500</b>sold in 2 purchases; 5 ADA raised, locked</div>
+    <div><b>26</b>vested tokens claimed by the team</div>
+  </div>
+  <p class="small" style="margin-top: 16px;">Floors: 20% locked · 180 days · 1,000 ADA minimum raise · 10-minute opening delay · 5% per purchase · 3-day ramp. Fees: 25 ADA per launch, 1% per purchase. Every address and transaction is in the README.</p>
+</section>
+
+<!-- 13. Business model -->
+<section class="slide">
+  <p class="kicker">Business model</p>
+  <h2>Two fees enforced on-chain, two services on top.</h2>
+  <div style="display: grid; grid-template-columns: 410px 1fr; gap: 40px; align-items: start;">
+    <ul class="points compact">
+      <li><b>Launch fee.</b> 25 ADA on preprod; proposed 1,000 ADA (about USD 128) on mainnet, below Team Finance's USD 150 for a lock alone.</li>
+      <li><b>Sale fee.</b> 1% of each purchase, paid by the buyer on top. PinkSale takes 5% of the raise.</li>
+      <li><b>Verification API and badge.</b> The check stays free; a hosted, indexed answer with an SLA is sold.</li>
+      <li><b>Partner tier.</b> Other launchpads offer "team locked" on the launch policy, for a revenue share.</li>
+    </ul>
+    <table>
+      <thead><tr><th>ADA per year</th><th class="num">Conservative</th><th class="num">Base</th><th class="num">Ambitious</th></tr></thead>
+      <tbody>
+        <tr><td>Launches</td><td class="num">50</td><td class="num">200</td><td class="num">800</td></tr>
+        <tr><td>Launch fees (1,000 ADA each)</td><td class="num">50,000</td><td class="num">200,000</td><td class="num">800,000</td></tr>
+        <tr><td>Sale fees (1% of a 10,000 ADA raise)</td><td class="num">5,000</td><td class="num">20,000</td><td class="num">80,000</td></tr>
+        <tr><td>API (500 ADA a month per customer)</td><td class="num">0</td><td class="num">12,000</td><td class="num">36,000</td></tr>
+        <tr><td>Partners (250 ADA per launch)</td><td class="num">0</td><td class="num">12,500</td><td class="num">50,000</td></tr>
+        <tr><td>Running costs</td><td class="num">−3,000</td><td class="num">−6,000</td><td class="num">−15,000</td></tr>
+        <tr class="total"><td>Operating result</td><td class="num">52,000</td><td class="num">238,500</td><td class="num">951,000</td></tr>
+        <tr><td>In USD</td><td class="num">6,656</td><td class="num">30,528</td><td class="num">121,728</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="sources">Assumptions, not measurements: launches per year, a 10,000 ADA average raise, API customers (0 / 2 / 6), partner launches (0 / 50 / 200). Only the price is measured: ADA = USD 0.128 (CoinGecko, 10 Dec 2026). One-off cost before mainnet: an audit, typically USD 5,000–20,000 for simple contracts, repaid in about 8 months at the upper end (base case) or 9 months at the lower end (conservative case). Benchmarks and sources: pitch/rugproof-pitch.pdf.</p>
+</section>
+
+<!-- 14. Roadmap -->
+<section class="slide">
+  <p class="kicker">Roadmap</p>
+  <h2>From preprod to mainnet: the audit comes first.</h2>
+  <div class="grid-3">
+    <div class="phase now">
+      <h3>Now<small>live on preprod</small></h3>
+      <ul class="points compact">
+        <li>Launch policy and public sale</li>
+        <li>Builders, CLI, devnet end-to-end test</li>
+        <li>Verifier and web app, hosted</li>
+        <li>Runs locally on Koios with no key, as Blockfrost shuts down</li>
+      </ul>
+    </div>
+    <div class="phase">
+      <h3>Next<small>mainnet</small></h3>
+      <ul class="points compact">
+        <li>Independent audit of the two validators</li>
+        <li>Mainnet floors: 24-hour opening delay, 7-day ramp</li>
+        <li>First ten launches by hand, with Latin American Cardano teams</li>
+        <li>Several team beneficiaries per launch</li>
+      </ul>
+    </div>
+    <div class="phase">
+      <h3>Later<small>reach</small></h3>
+      <ul class="points compact">
+        <li>Locked liquidity under the same rule</li>
+        <li>Hosted verification API; the badge in one wallet and one DEX</li>
+        <li>Partner tier for existing launchpads</li>
+        <li>Cliff schedules, when ContractsLibrary supports them</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- 15. Closing -->
+<section class="slide closing">
+  <div class="rule-bar"></div>
+  <h1 style="font-size: 64px;">Check before you buy.</h1>
+  <p class="promise" style="font-size: 28px; margin-top: 22px; max-width: 1000px; line-height: 1.35;">A token launched through rugproof cannot exist without its team locked and the rest on public sale. Anyone can check it.</p>
+  <dl class="links">
+    <dt>App</dt><dd>leonardoprimero.github.io/rugproof</dd>
+    <dt>Code</dt><dd>github.com/leonardoprimero/rugproof</dd>
+    <dt>Specs</dt><dd>spec/launch.md · spec/sale.md</dd>
+    <dt>Demo token</dt><dd class="mono" style="font-size: 18px; padding-top: 3px;">0e0827586d260a762456a5eb82ec8536e67388a3777feb1964040eb2</dd>
+  </dl>
+  <p class="byline" style="margin-top: 36px; font-size: 19px; color: var(--muted);">Leonardo Caliva · @leonardoprimero</p>
+</section>
+
+</body>
+</html>
