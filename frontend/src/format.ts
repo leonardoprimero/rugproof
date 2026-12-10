@@ -44,3 +44,19 @@ export function tokenName(hex: string): string {
 
 /** A long hash or address, shortened for reading; the full value goes in a title. */
 export const short = (s: string) => (s.length > 24 ? `${s.slice(0, 12)}…${s.slice(-8)}` : s);
+
+/**
+ * An ADA amount typed by a person ("1.5", "0.000001") as lovelace, or null
+ * when it is not a positive number with at most six decimals.
+ */
+export function parseAda(text: string): bigint | null {
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(text.trim());
+  if (match === null) return null;
+  const lovelace = BigInt(match[1]!) * 1_000_000n + BigInt((match[2] ?? "").padEnd(6, "0"));
+  return lovelace > 0n ? lovelace : null;
+}
+
+/** A whole number of units typed by a person, or null. */
+export function parseUnits(text: string): bigint | null {
+  return /^\d+$/.test(text.trim()) ? BigInt(text.trim()) : null;
+}

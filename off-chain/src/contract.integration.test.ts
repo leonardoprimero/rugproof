@@ -40,6 +40,7 @@ import {
   closeRedeemer,
   descendsFromMint,
   proceedsLockDatum,
+  releasedNow,
   type SaleDatum,
   saleAddress,
   saleDatumToData,
@@ -54,9 +55,11 @@ import { verifyLaunch } from "./verify.js";
 // the node reject a purchase before the sale opens, a close before its close
 // time, and a launch below the minimum raise; see a launch below the lock
 // floor and a launch while paused rejected by the policy, while purchases go
-// on; buy once the sale opens, with the proceeds vesting from the purchase's
-// upper bound; see the node reject a purchase above the cap and other bad
-// purchases; claim the vested part of the lock and of the sale's proceeds;
+// on; once the sale opens, see the builder refuse and the node reject a
+// purchase beyond what the release ramp has let out (the sale UTxO stays),
+// then buy what is released after waiting, with the proceeds vesting from the
+// purchase's upper bound; see the node reject a purchase above the cap and
+// other bad purchases; claim the vested part of the lock and of the sale's proceeds;
 // close the sale after its close time (and see a same-datum UTxO the close
 // puts back not taken for the sale); and verify the token from the chain. It
 // is gated so it runs ONLY
@@ -143,6 +146,11 @@ const FLOORS: LaunchFloors = {
   minSaleDelayMs: 30_000,
   /** 5% of the sale per purchase: 40,000 units of 800,000. */
   maxBuyBps: 500,
+  /**
+   * The sale is released over two minutes from its opening: 6,666 units a
+   * second, so 20,000 three seconds in, and all of it after the close time.
+   */
+  saleRampMs: 120_000,
 };
 const LAUNCH_FEE = 5_000_000n;
 /** 1% of every purchase to the treasury. */
@@ -379,6 +387,7 @@ async function validitySlots(
       price: PRICE,
       forSale: 800_000n,
       maxBuyBps: FLOORS.maxBuyBps,
+      saleRampMs: FLOORS.saleRampMs,
       saleStart: lockDatum.startTime + FLOORS.minSaleDelayMs,
       beneficiary,
       proceedsDuration: FLOORS.minVestingMs,
@@ -513,10 +522,59 @@ async function validitySlots(
       code: "EVALUATION_FAILED",
     });
 
-    // The sale opens. Accepted while paused (a pause stops launches only): a
-    // purchase of 20,000 units, 200 ADA, fee 2 ADA.
-    await waitUntil(provider, terms.saleStart);
+    // The sale opens, releasing nothing yet: the builder refuses a purchase
+    // valid from the opening, naming when the first unit is released
+    // (ceil(120,000 / 800,000) = 1 ms later).
+    await waitUntil(provider, terms.saleStart + 1_000);
+    await expect(
+      buyerPad.buy(launch.policyId, 20_000n, { now: terms.saleStart }),
+    ).rejects.toThrow(
+      `Nothing is released for sale yet at ${new Date(terms.saleStart).toISOString()}: ` +
+        "the sale releases its 800000 units gradually over 120000 ms from its opening, and 0 are " +
+        `sold. The next unit is released at ${new Date(terms.saleStart + 1).toISOString()}.`,
+    );
+    // A second after the opening the ramp has released 6,666 units. A
+    // purchase of 6,667 valid from then, built against a ramp of 1 ms and
+    // submitted unevaluated, is rejected by the node; the sale UTxO stays, and
+    // is still the live sale.
+    const rampFrom = terms.saleStart + 1_000;
+    expect(releasedNow(terms, 800_000n, rampFrom)).toMatchObject({ released: 6_666n, buyableNow: 6_666n });
+    await expect(buyerPad.buy(launch.policyId, 6_667n, { now: rampFrom })).rejects.toThrow(
+      /Only 6666 units are released and unsold/,
+    );
+    const beyondRamp = buyParts({
+      saleUtxo: opened!.utxo,
+      sale: { ...terms, saleRampMs: 1 },
+      amount: 6_667n,
+      coinsPerUtxoSize,
+      network,
+      validFrom: rampFrom,
+      validUntil: (await chainTime(provider)) + BUY_TTL,
+    });
+    expect(beyondRamp.schedule.validFrom).toBe(rampFrom);
+    const beyondRampBuy = await trySubmitUnchecked(
+      network,
+      provider,
+      buyer.wallet,
+      withBudget(beyondRamp.parts, opened!.utxo, buyRedeemer(6_667n)),
+    );
+    console.log("buy beyond the ramp:", scriptFailure(beyondRampBuy));
+    expect(scriptFailure(beyondRampBuy), "the node should reject a buy beyond the ramp").toBe(
+      "rejected: Plutus script failed",
+    );
+    expect(await isUnspent(provider, opened!.utxo)).toBe(true);
+    expect((await buyerPad.findSale(launch.policyId))?.utxo.input).toEqual(opened!.utxo.input);
+    expect(units(await provider.fetchAddressUTxOs(buyer.address), unit)).toBe(0n);
+
+    // Accepted once the ramp has released it, while paused (a pause stops
+    // launches only): after waiting until 20,000 units are out, three seconds
+    // in, a purchase of 20,000 units, 200 ADA, fee 2 ADA.
+    const released20k = releasedNow(terms, 800_000n, terms.saleStart);
+    expect(released20k.nextUnitAt).toBe(terms.saleStart + 1);
+    await waitUntil(provider, terms.saleStart + 3_000);
     const buy1 = await buyerPad.buy(launch.policyId, 20_000n, { ttlMs: BUY_TTL });
+    expect(buy1.schedule.validFrom).toBeGreaterThanOrEqual(terms.saleStart + 3_000);
+    expect(releasedNow(terms, 800_000n, buy1.schedule.validFrom).buyableNow).toBeGreaterThanOrEqual(20_000n);
     expect(buy1.quote).toEqual({ cost: 200_000_000n, proceeds: 200_000_000n, fee: 2_000_000n });
     await waitForTx(provider, await signAndSubmit(buy1.built), buyer.address);
     const buy1Tx = buy1.built.txHash;
@@ -560,9 +618,13 @@ async function validitySlots(
     );
 
     // Above the cap: refused by the builder, and rejected by the node when
-    // built against a looser cap and submitted unevaluated.
+    // built against a looser cap and submitted unevaluated, once the ramp has
+    // released enough for it (20,000 sold + 40,001: ten seconds in), so only
+    // the cap is broken.
     await expect(buyerPad.buy(launch.policyId, 40_001n)).rejects.toThrow(/at most 40000 units/);
+    await waitUntil(provider, terms.saleStart + 10_000);
     const now = await chainTime(provider);
+    expect(releasedNow(terms, 780_000n, now).released).toBeGreaterThanOrEqual(60_001n);
     const overCap = buyParts({
       saleUtxo: afterBuy1!.utxo,
       sale: { ...afterBuy1!.datum, maxBuyBps: 10_000 },
@@ -694,6 +756,40 @@ async function validitySlots(
     expect(units([afterBuy2!.utxo], unit)).toBe(779_999n);
     expect(units(await provider.fetchAddressUTxOs(buyer.address), unit)).toBe(20_001n);
 
+    // The verifier reports the live sale from the chain: its terms, the two
+    // purchases found by following the sale from the launch (the second one
+    // spent the buyer's 20,000 units too, so it counts only the one bought),
+    // the buyer, the ramp now, the floors, and no free token at launch.
+    const live1 = await verifyLaunch(chain, deployment, launch.policyId);
+    if (!live1.launched) throw new Error("the launched token should verify");
+    expect(live1.freeAtLaunch).toBe(0n);
+    expect(live1.floors).toEqual(FLOORS);
+    expect(live1.sale).toMatchObject({
+      address: saleAddr,
+      status: "live",
+      price: PRICE,
+      forSale: 800_000n,
+      maxBuyBps: FLOORS.maxBuyBps,
+      maxPerPurchase: 40_000n,
+      saleStart: terms.saleStart,
+      saleRampMs: FLOORS.saleRampMs,
+      rampEnd: terms.saleStart + FLOORS.saleRampMs,
+      proceedsDuration: terms.proceedsDuration,
+      closeAfter: terms.closeAfter,
+      feeBps: SALE_FEE_BPS,
+      treasury,
+      beneficiary,
+      sold: 20_001n,
+      remaining: 779_999n,
+      raised: 20_001n * PRICE,
+      buyers: [{ address: buyer.address, quantity: 20_001n }],
+    });
+    expect(live1.sale!.purchases.map((p) => [p.txHash, p.amount, p.recipients])).toEqual([
+      [buy1Tx, 20_000n, [{ address: buyer.address, quantity: 20_000n }]],
+      [buy2Tx, 1n, [{ address: buyer.address, quantity: 1n }]],
+    ]);
+    expect(live1.sale!.released).toBe(releasedNow(terms, 779_999n, live1.now).released);
+
     // The beneficiary claims what has vested a minute into the schedule; the
     // rest stays locked under the same datum.
     await waitUntil(provider, lockDatum.startTime + 60_000);
@@ -770,6 +866,10 @@ async function validitySlots(
         withdrawn: 200_000n - left,
       },
       distribution: [{ address: saleAddr, quantity: 800_000n }],
+      floors: FLOORS,
+      freeAtLaunch: 0n,
+      // Closed by the beneficiary: no UTxO descends from the launch's sale.
+      sale: { status: "ended", price: PRICE, forSale: 800_000n, sold: null, purchases: [] },
     });
     if (!report.launched) throw new Error("unreachable");
     expect(report.lock.utxos.map((u) => u.input.txHash)).toEqual([claim.txHash]);

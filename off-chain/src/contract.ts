@@ -59,6 +59,7 @@ import {
   saleDatumToData,
 } from "./sale.js";
 import {
+  assertValidTreasury,
   chainTime,
   decodeSettings,
   findSettingsUtxo,
@@ -105,8 +106,9 @@ export const LAUNCH_TTL_MS = 180_000;
  * `minLockedBps` of its supply for at least `minVestingMs`, and puts the rest
  * up for sale at a price raising at least `minRaise` if it sells out, opening
  * at least `minSaleDelayMs` after the launch, in purchases of at most
- * `maxBuyBps` of the sale. They are parameters of the `launch` policy, so they
- * are part of every policy id.
+ * `maxBuyBps` of the sale, released linearly over `saleRampMs` from the
+ * opening. They are parameters of the `launch` policy, so they are part of
+ * every policy id.
  */
 export type LaunchFloors = {
   /** Minimum share of the supply that must be locked, in basis points. */
@@ -119,18 +121,24 @@ export type LaunchFloors = {
   minSaleDelayMs: number;
   /** Largest purchase per transaction, in basis points of the units for sale (1..10_000). */
   maxBuyBps: number;
+  /**
+   * The sale is released linearly over this many ms from its opening: at any
+   * time at most the elapsed share of it can have been sold in total.
+   */
+  saleRampMs: number;
 };
 
 /**
- * Throws unless the floors guarantee something and can be met: a whole share
- * in `(0, 10_000]` bps, a whole, positive duration, a whole, non-negative
- * minimum raise (lovelace) and sale delay (ms), and a whole purchase cap in
- * `[1, 10_000]` bps.
+ * Throws unless the floors guarantee something and can be met, as the
+ * `launch` policy requires: a whole share in `(0, 10_000]` bps, and whole,
+ * positive minimum vesting (ms), minimum raise (lovelace), sale delay (ms)
+ * and release ramp (ms), and a whole purchase cap in `[1, 10_000]` bps. The
+ * policy rejects every launch of a launchpad with other floors.
  */
 export function assertValidFloors(floors: LaunchFloors): void {
-  const { minLockedBps, minVestingMs, minRaise, minSaleDelayMs, maxBuyBps } = floors;
+  const { minLockedBps, minVestingMs, minRaise, minSaleDelayMs, maxBuyBps, saleRampMs } = floors;
   const bps = Number(BPS_DENOMINATOR);
-  const whole = [minLockedBps, minVestingMs, minRaise, minSaleDelayMs, maxBuyBps].every(
+  const whole = [minLockedBps, minVestingMs, minRaise, minSaleDelayMs, maxBuyBps, saleRampMs].every(
     (n) => Number.isSafeInteger(n),
   );
   if (
@@ -139,17 +147,77 @@ export function assertValidFloors(floors: LaunchFloors): void {
       minLockedBps > 0 &&
       minLockedBps <= bps &&
       minVestingMs > 0 &&
-      minRaise >= 0 &&
-      minSaleDelayMs >= 0 &&
+      minRaise > 0 &&
+      minSaleDelayMs > 0 &&
       maxBuyBps >= 1 &&
-      maxBuyBps <= bps
+      maxBuyBps <= bps &&
+      saleRampMs > 0
     )
   ) {
     throw new Error(
       `Invalid floors: need whole numbers with 0 < minLockedBps <= ${bps}, minVestingMs > 0, ` +
-        `minRaise >= 0, minSaleDelayMs >= 0 and 1 <= maxBuyBps <= ${bps}; got ` +
-        `${minLockedBps} bps, ${minVestingMs} ms, ${minRaise} lovelace, ${minSaleDelayMs} ms ` +
-        `and ${maxBuyBps} bps`,
+        `minRaise > 0, minSaleDelayMs > 0, 1 <= maxBuyBps <= ${bps} and saleRampMs > 0; got ` +
+        `${minLockedBps} bps, ${minVestingMs} ms, ${minRaise} lovelace, ${minSaleDelayMs} ms, ` +
+        `${maxBuyBps} bps and ${saleRampMs} ms`,
+    );
+  }
+}
+
+/**
+ * The weakest floors a launchpad on a public network should have. The
+ * `launch` policy accepts any positive value, but a 1 ms vesting, ramp or
+ * delay, or a 1 lovelace raise, makes its guarantees meaningless; the floors
+ * are immutable and part of every policy id, so a weak deployment cannot be
+ * fixed later. Devnet tests use shorter floors on purpose.
+ */
+export const MIN_PUBLIC_FLOORS = {
+  /** One day. */
+  minVestingMs: 86_400_000,
+  /** One day. */
+  saleRampMs: 86_400_000,
+  /** Five minutes. */
+  minSaleDelayMs: 300_000,
+  /** 100 ADA. */
+  minRaise: 100_000_000,
+} as const;
+
+/**
+ * The floors below `MIN_PUBLIC_FLOORS`, each with what it is and what it
+ * should be at least, in plain words. Empty when none is.
+ */
+export function weakFloors(floors: LaunchFloors): string[] {
+  const weak: string[] = [];
+  const check = (key: keyof typeof MIN_PUBLIC_FLOORS, what: string, unit: string) => {
+    if (floors[key] < MIN_PUBLIC_FLOORS[key]) {
+      weak.push(`${what} is ${floors[key]} ${unit}, below ${MIN_PUBLIC_FLOORS[key]} ${unit}`);
+    }
+  };
+  check("minVestingMs", "min_vesting_ms", "ms");
+  check("saleRampMs", "sale_ramp_ms", "ms");
+  check("minSaleDelayMs", "min_sale_delay_ms", "ms");
+  check("minRaise", "min_raise", "lovelace");
+  return weak;
+}
+
+/**
+ * Throws for floors `weakFloors` finds weak when deploying to a public
+ * network (`network` "preprod" or "mainnet", not a local devnet), unless
+ * `allowWeak`. A devnet, or preview, takes any valid floors.
+ */
+export function assertDeployableFloors(
+  floors: LaunchFloors,
+  target: { network: string; devnet: boolean },
+  allowWeak = false,
+): void {
+  if (allowWeak || target.devnet || !(target.network === "preprod" || target.network === "mainnet")) {
+    return;
+  }
+  const weak = weakFloors(floors);
+  if (weak.length > 0) {
+    throw new Error(
+      `Refusing to deploy weak floors on ${target.network}: ${weak.join("; ")}. The floors are ` +
+        "immutable and part of every policy id, so a launchpad deployed with them guarantees " +
+        "almost nothing. Raise them, or pass --allow-weak-floors to deploy anyway.",
     );
   }
 }
@@ -189,6 +257,7 @@ export const LAUNCH_PARAMETERS = [
   "min_raise",
   "min_sale_delay_ms",
   "max_buy_bps",
+  "sale_ramp_ms",
   "utxo_ref",
 ] as const;
 
@@ -214,6 +283,7 @@ export function launchPolicy(
     min_raise: BigInt(floors.minRaise),
     min_sale_delay_ms: BigInt(floors.minSaleDelayMs),
     max_buy_bps: BigInt(floors.maxBuyBps),
+    sale_ramp_ms: BigInt(floors.saleRampMs),
     utxo_ref: mConStr0([utxoRef.txHash, utxoRef.outputIndex]),
   };
   const code = applyParamsToScript(
@@ -368,6 +438,7 @@ export function saleTerms(
     price: input.price,
     forSale: rest,
     maxBuyBps: floors.maxBuyBps,
+    saleRampMs: floors.saleRampMs,
     saleStart: validUntil + saleDelayMs,
     beneficiary: input.beneficiary,
     proceedsDuration,
@@ -385,7 +456,8 @@ export function saleTerms(
  * range ends at `validUntil`, where the vesting schedule starts, so the policy
  * sees a schedule that cannot have started before the launch; the sale opens
  * `saleDelayMs` later. No token goes to the payer. Throws for floors
- * `assertValidFloors` refuses, a lock outside `(0, supply]`, or sale terms
+ * `assertValidFloors` refuses, a treasury at the sale script
+ * (`assertValidTreasury`), a lock outside `(0, supply]`, or sale terms
  * `saleTerms` refuses.
  */
 export function launchTokenParts(p: LaunchTokenParams): {
@@ -393,6 +465,7 @@ export function launchTokenParts(p: LaunchTokenParams): {
   policyId: string;
 } {
   assertValidFloors(p.floors);
+  assertValidTreasury(p.treasury, saleValidator().hash);
   if (!(p.locked > 0n && p.locked <= p.supply)) {
     throw new Error(`Lock between 1 and the supply (${p.supply}), got ${p.locked}`);
   }
@@ -673,8 +746,10 @@ export class Launchpad {
    * policy id or by the sale UTxO itself (see `buyParts`), valid from `now`
    * (default: the chain's) for `ttlMs` (default `BUY_TTL_MS`). The wallet pays
    * the proceeds lock, the fee and the transaction fee, and receives the
-   * units. Throws before the sale opens, naming the opening time, and for an
-   * amount above the per-purchase cap. Returns the built, UNSIGNED
+   * units. Throws before the sale opens, naming the opening time, for an
+   * amount above the per-purchase cap, and for one beyond what the release
+   * ramp has let out and is unsold at `now` (naming when the next unit is
+   * released; see `releasedNow`). Returns the built, UNSIGNED
    * transaction, what it pays, when its proceeds vest, and the sale it
    * spends. Check the token with `verifyLaunch` before buying.
    */

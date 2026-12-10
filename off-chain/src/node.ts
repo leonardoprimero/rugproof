@@ -168,7 +168,8 @@ export const DEPLOYMENT_FILE = "launchpad.json";
 /**
  * The launchpad deployment saved at `path`, or null when there is none.
  * Throws for a record written before the public sale (no `saleHash`) or
- * before its floors (no `minRaise`, `minSaleDelayMs` or `maxBuyBps`): its
+ * before its floors (no `minRaise`, `minSaleDelayMs`, `maxBuyBps` or
+ * `saleRampMs`): its
  * Settings layout or launch policy is not this build's, so redeploy with
  * `settings-init`.
  */
@@ -182,7 +183,7 @@ export function loadDeployment(path = DEPLOYMENT_FILE): LaunchpadDeployment | nu
     );
   }
   const floors: Partial<LaunchFloors> = deployment.floors ?? {};
-  const missing = (["minRaise", "minSaleDelayMs", "maxBuyBps"] as const).filter(
+  const missing = (["minRaise", "minSaleDelayMs", "maxBuyBps", "saleRampMs"] as const).filter(
     (key) => typeof floors[key] !== "number",
   );
   if (missing.length > 0) {

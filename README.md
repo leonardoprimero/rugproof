@@ -54,7 +54,7 @@ rugproof/
 ├── on-chain/                   # Aiken
 ├── off-chain/                  # MeshJS (TypeScript)
 ├── devnet/                     # Yaci DevKit (TypeScript)
-├── frontend/                   # Web app: Verify, Launch, Claim (Vite + React)
+├── frontend/                   # Web app: Verify, Launch, Buy, Claim (Vite + React)
 ├── blueprint/                  # CIP-57 Plutus blueprint (drop or build plutus.json here)
 ├── spec/                       # Protocol specification (plain Markdown)
 └── README.md
@@ -67,7 +67,7 @@ Prerequisites: [just](https://github.com/casey/just), [Aiken](https://aiken-lang
 ```bash
 just build    # Build all components (on-chain first, so the blueprint exists)
 just test     # Build the blueprint, then run every component's tests in order
-just frontend # Serve the web app against preprod (needs a provider key, see Frontend)
+just frontend # Serve the web app against preprod (no key needed: reads Koios through its server; see Frontend)
 just clean    # Remove build artifacts
 ```
 
@@ -106,19 +106,23 @@ The `launch` minting policy (see [`spec/launch.md`](spec/launch.md)) builds on t
 - **Linear vesting**: a token can only be minted if, in the same transaction, the team's share is locked in it for at least the launchpad's floors. It also holds the ada every buyer pays in the token's public sale, locked for the team for the proceeds duration (at least the same floor), counted from each purchase.
 - **Settings**: holds the launch fee, the sale fee (basis points of every purchase), the treasury both go to, and a `pause_protocol` flag; while the flag is `true`, no token can be launched (purchases and claims go on).
 
-The rest of the supply goes to one UTxO at rugproof's own `sale` validator (see [`spec/sale.md`](spec/sale.md)), which sells it at the launcher's fixed price. The launchpad's sale floors are launch parameters too: selling out must raise at least `min_raise`, the sale opens at least `min_sale_delay_ms` after the launch, and one purchase takes at most `max_buy_bps` of the sale.
+The rest of the supply goes to one UTxO at rugproof's own `sale` validator (see [`spec/sale.md`](spec/sale.md)), which sells it at the launcher's fixed price. The launchpad's sale floors are launch parameters too: selling out must raise at least `min_raise`, the sale opens at least `min_sale_delay_ms` after the launch, one purchase takes at most `max_buy_bps` of the sale, and the sale is released linearly over `sale_ramp_ms` from its opening, so however many purchases are chained, no more than the elapsed share of the ramp can have been sold.
 
 Both ship precompiled in `@contracts-library/meshjs`, so they aren't in `blueprint/plutus.json`. Drive the launchpad from the off-chain component, deploying it before launching any token:
 
 ```bash
 # Settings with a 25 ADA launch fee and a 1% (100 bps) sale fee to <treasury>.
 # Floors, in the launch policy's order: every launch locks >= 20% for >= 180
-# days, and its sale raises >= 1,000 ADA if it sells out, opens >= 1 hour after
-# the launch and sells <= 1% (100 bps) of itself per purchase.
-# settings-init <fee> <treasury> <sale_fee_bps> <bps> <vesting_ms> <min_raise> <sale_delay_ms> <max_buy_bps> [delay]
-just -f off-chain/Justfile settings-init 25000000 <treasury> 100 2000 15552000000 1000000000 3600000 100  # saves launchpad.json
+# days, and its sale raises >= 1,000 ADA if it sells out, opens >= 10 minutes
+# after the launch, sells <= 5% (500 bps) of itself per purchase and is
+# released linearly over 3 days from its opening. The treasury must not be the
+# sale script. On preprod and mainnet, floors under a day of vesting or ramp,
+# a 5 minute delay or a 100 ADA raise are refused (they are immutable) unless
+# you add --allow-weak-floors; the devnet takes any.
+# settings-init <fee> <treasury> <sale_fee_bps> <bps> <vesting_ms> <min_raise> <sale_delay_ms> <max_buy_bps> <sale_ramp_ms> [delay] [--allow-weak-floors]
+just -f off-chain/Justfile settings-init 25000000 <treasury> 100 2000 15552000000 1000000000 600000 500 259200000  # saves launchpad.json
 just -f off-chain/Justfile launch <name> <supply> <locked> <vesting_ms> <price>    # the rest goes on sale at <price> lovelace per unit
-just -f off-chain/Justfile buy <policy_id> <amount>                                # buy from the token's sale, once it opens
+just -f off-chain/Justfile buy <policy_id> <amount>                                # buy from the token's sale, once it opens, within what is released
 just -f off-chain/Justfile claim <tx-hash>                                         # claim what has vested in the lock that tx left
 just -f off-chain/Justfile claim-proceeds <policy_id>                              # the beneficiary claims the sale's vested ada
 just -f off-chain/Justfile close <policy_id>                                       # after the close time: take back the unsold units
@@ -132,31 +136,39 @@ The library is pre-release and not audited: its behavior and script hashes may c
 
 `verifyLaunch` in the off-chain library ([`off-chain/src/verify.ts`](off-chain/src/verify.ts)) answers, for any policy id, whether the token was launched by this launchpad. It trusts no metadata and no registry: it fetches the transaction that minted the token and recomputes the `launch` policy id from the launchpad's parameters and each of that transaction's inputs. Only a match proves the token was created under the policy, and so that its team's share was locked in the same transaction (see [`spec/launch.md`](spec/launch.md)). The report gives the lock (amount, share of the supply, schedule, beneficiary), how much has vested and how much is still locked now, and where the rest of the supply went at launch.
 
-It reads the chain through a Blockfrost-compatible API: `assets/policy/{policy_id}`, `assets/{unit}/history`, `txs/{hash}/utxos`, `addresses/{address}/utxos/{unit}` and `blocks/latest`. The Yaci devnet's indexer serves all of them except `assets/policy/{policy_id}`, so on a devnet `chainReader` ([`off-chain/src/node.ts`](off-chain/src/node.ts)) answers that one from the indexer's `assets/policy/{policy}/history`. The sale finder (`findSaleUtxo`) reads the same paths, plus `txs/{hash}/redeemers` and `scripts/datum/{hash}/cbor` (the redeemer's data), which Yaci Store serves: it takes the sale output the mint transaction created and follows it through every transaction spent with `Buy` to the live sale UTxO, so neither a copy made with the same datum nor a UTxO a `Close` puts back is taken for the sale. When the indexer does not serve a redeemer, it says so instead of guessing.
+It also reports the token's public sale (terms, sold, remaining, raised, the release ramp now, the cap, opening, close, fee, and every purchase with its buyer, found by following the sale from the launch), the launchpad's floors, and how many tokens anyone received free at launch (0: only the lock and the sale hold the token). It reads the chain through a Blockfrost-compatible API, one request at a time: `assets/policy/{policy_id}`, `assets/{unit}/history`, `txs/{hash}/utxos`, `addresses/{address}/utxos/{unit}`, `addresses/{address}/utxos` (a sold-out sale), `txs/{hash}/redeemers`, `scripts/datum/{hash}/cbor` and `blocks/latest`; `koiosChainReader` ([`off-chain/src/koios.ts`](off-chain/src/koios.ts)) answers the same paths from Koios. The Yaci devnet's indexer serves all of them except `assets/policy/{policy_id}`, so on a devnet `chainReader` ([`off-chain/src/node.ts`](off-chain/src/node.ts)) answers that one from the indexer's `assets/policy/{policy}/history`. The sale finder (`findSaleUtxo`) reads the same paths, plus `txs/{hash}/redeemers` and `scripts/datum/{hash}/cbor` (the redeemer's data), which Yaci Store serves: it takes the sale output the mint transaction created and follows it through every transaction spent with `Buy` to the live sale UTxO, so neither a copy made with the same datum nor a UTxO a `Close` puts back is taken for the sale. When the indexer does not serve a redeemer, it says so instead of guessing.
 
 ## Frontend
 
-`frontend/` is a single-page app for token holders and launchers, running against preprod:
+`frontend/` is a single-page app for token holders and launchers, running against preprod. It has four views:
 
-- **Verify**: paste a policy id and read, in one sentence, whether the team is locked, then the numbers. No wallet needed.
-- **Launch**: with a CIP-30 wallet, launch a token: name, supply, locked share and vesting duration, checked against the launchpad's floors before anything is built. Shows the fee.
-- **Claim**: with the wallet that receives a lock, claim what has vested.
+- **Verify** (no wallet): paste a policy id and read, in one sentence, whether the team is locked and whether it got any free tokens at launch, then the numbers: the lock and its schedule, the launchpad's floors (fixed forever and part of the policy id, so a token's guarantees are only as strong as they are), and the public sale in plain language: its verdict first, then the price, units for sale, sold, still for sale, raised so far, the release ramp (released so far, buyable now and when the next unit is released), the cap per purchase, opening and close times, where the ADA goes, the sale fee, and a table of buyers with how much of the sale each holds.
+- **Launch** (CIP-30 wallet): token name, supply, locked share, vesting duration and the sale price in ADA per token. The form is checked with the same rules and messages as the off-chain builder (minimum locked share and vesting, minimum raise, at least one unit per purchase) before anything is built, and shows what the launch will do before the wallet signs: the lock's schedule, the sale's opening time, release ramp, cap per purchase and close time, the launch fee and the sale fee.
+- **Buy** (CIP-30 wallet): paste a policy id to find the token's genuine sale (followed purchase by purchase from the launch, so a copy is never offered); see the price, what is released now, what one purchase can take now and the next release; enter an amount (capped at what is buyable now) and see the cost, the fee, the total, and that the ADA is locked for the team over the proceeds duration; then sign. It says so before the opening and while nothing new is released.
+- **Claim** (the team's wallet): claim the tokens the lock has released, claim each ADA proceeds lock of the sale as it is released, and close the sale after its close time to take back what is unsold.
 
-It needs a provider key for preprod in one of two environment variables: `VITE_BLOCKFROST_PROJECT_ID`, a [Blockfrost](https://blockfrost.io) project id, or `VITE_DEMETER_API_KEY`, the API key of a [Demeter](https://demeter.run) Blockfrost port on `cardano-preprod`. Export it in your shell or put it in the gitignored `.env.local` at the repository root (`.env.example` lists it); never commit it. The app runs in the browser with no backend, so the key is part of the page it serves: use a key for preprod only. Then, from the repository root:
+It reads the chain through one provider object, one request at a time (free tiers rate-limit bursts):
+
+- [Koios](https://koios.rest) by default, whose public tier needs no key. Koios's public endpoint sends no CORS headers to most browser origins (tested 10 Dec 2026 from `localhost` and `github.io`), so the app reads it same-origin, at `/koios`, through a proxy that `just frontend`'s server (`vite preview`, and `vite dev`) runs to `https://preprod.koios.rest/api/v1` (see [`frontend/vite.config.ts`](frontend/vite.config.ts)). Optional: `VITE_KOIOS_API_KEY` (a Koios API key, for higher limits; sent through the proxy) and `VITE_KOIOS_URL` (another Koios API base URL, read directly from the browser instead of through the proxy; a non-public URL needs the key).
+- `VITE_DEMETER_API_KEY`, the API key of a [Demeter](https://demeter.run) Blockfrost-compatible port on `cardano-preprod`, which takes precedence over Koios.
+- `VITE_BLOCKFROST_PROJECT_ID`, a [Blockfrost](https://blockfrost.io) project id, which takes precedence over both. Blockfrost no longer accepts new accounts and ends preprod access on 30 Dec 2026.
+
+Export them in your shell or put them in the gitignored `.env.local` at the repository root (`.env.example` lists them); never commit a key. The app runs in the browser with no backend, so a key is part of the page it serves: use a preprod-only key. A small footer says which provider is in use. A static copy of `frontend/dist` (GitHub Pages, any plain file host) has no proxy: build it with `VITE_DEMETER_API_KEY` or another key above, or it says that it needs one. From the repository root:
 
 ```bash
-export VITE_BLOCKFROST_PROJECT_ID=preprod...   # your Blockfrost preprod project id
-# or: export VITE_DEMETER_API_KEY=...         # your Demeter Blockfrost API key for preprod
-just frontend                                 # serves http://localhost:4173
+just frontend                                 # serves http://localhost:4173, reading preprod through Koios
+# optional, before it:
+# export VITE_DEMETER_API_KEY=...             # a Demeter Blockfrost-compatible preprod key
+# export VITE_KOIOS_API_KEY=...               # a Koios API key
 ```
 
-`just frontend` builds the on-chain blueprint and the off-chain library, installs the app's dependencies, builds the app and serves it. Without the key the app says so and which variable to set. The launchpad it uses (network, Settings instance and floors) is in [`frontend/launchpad.json`](frontend/launchpad.json): `network` plus the `deployment` that `just -f off-chain/Justfile settings-init` saves to `off-chain/launchpad.json`, or `null` until the launchpad is deployed on that network, in which case the app shows that state.
+`just frontend` builds the on-chain blueprint and the off-chain library, installs the app's dependencies, builds the app and serves it. The launchpad it uses (network, Settings instance, floors and sale validator hash) is in [`frontend/launchpad.json`](frontend/launchpad.json): `network` plus the `deployment` that `just -f off-chain/Justfile settings-init` saves to `off-chain/launchpad.json`, or `null` until the launchpad is deployed on that network. With `null`, or a deployment made before the public sale (no `saleHash` or sale floors), every view says the launchpad is not deployed there yet.
 
 Building Mesh for the browser needs Node's built-ins, so [`frontend/vite.config.ts`](frontend/vite.config.ts) adds `vite-plugin-node-polyfills`, and resolves `@meshsdk/core` from the app so the app and the linked off-chain library share one copy.
 
 ## Devnet: Yaci DevKit
 
-The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test and the off-chain end-to-end test (Settings; a launch at the floors with the rest of the supply on sale at exactly the minimum raise; a purchase before the opening, an early close and a launch below the minimum raise, each refused by the builder and rejected by the node; launches rejected below the lock floor and while paused, while purchases still go through; a purchase once the sale opens, its proceeds vesting from its upper bound for the proceeds duration; a purchase above the cap and other bad purchases (underpaid proceeds, proceeds vesting from the launch, missing fee, changed datum) rejected by the node; claims of the lock and of the sale's proceeds; the close after its close time, with a same-datum UTxO it puts back not taken for the sale; the verifier), and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
+The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test and the off-chain end-to-end test (Settings; a launch at the floors with the rest of the supply on sale at exactly the minimum raise; a purchase before the opening, an early close and a launch below the minimum raise, each refused by the builder and rejected by the node; launches rejected below the lock floor and while paused, while purchases still go through; once the sale opens, a purchase beyond what the release ramp has let out refused by the builder (naming when the next unit is released) and rejected by the node with the sale UTxO unchanged, then a purchase of what is released after waiting, its proceeds vesting from its upper bound for the proceeds duration; a purchase above the cap and other bad purchases (underpaid proceeds, proceeds vesting from the launch, missing fee, changed datum) rejected by the node; claims of the lock and of the sale's proceeds; the close after its close time, with a same-datum UTxO it puts back not taken for the sale; the verifier, with the live sale's purchases, buyers and ramp, and no free tokens at launch), and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
 
 ```bash
 just test-integration

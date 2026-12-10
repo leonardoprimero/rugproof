@@ -1,11 +1,20 @@
-import { mConStr0, pubKeyAddress, serializeAddressObj, serializeData } from "@meshsdk/core";
+import {
+  mConStr0,
+  pubKeyAddress,
+  scriptAddress,
+  serializeAddressObj,
+  serializeData,
+} from "@meshsdk/core";
 import { addressToData, settingsDatumToData } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
+import { hasBundledBlueprint, saleValidator } from "./core.js";
 import {
   assertValidSaleFee,
+  assertValidTreasury,
   decodeSettings,
   type LaunchParams,
+  launchSettings,
   launchSettingsData,
   type SettingsDeployment,
   settingsRefFor,
@@ -123,5 +132,36 @@ describe("Launchpad Settings off-chain", () => {
     for (const bad of [-1, 10_001, 1.5, Number.NaN]) {
       expect(() => assertValidSaleFee(bad)).toThrow(/sale fee/);
     }
+  });
+
+  it("refuses a treasury whose payment credential is the sale script, whatever its stake", () => {
+    const SALE_HASH = "12".repeat(28);
+    const atSale = serializeAddressObj(scriptAddress(SALE_HASH), 0);
+    const stakedAtSale = serializeAddressObj(scriptAddress(SALE_HASH, STAKE_KEY), 0);
+    for (const ok of [ENTERPRISE, BASE, serializeAddressObj(scriptAddress("34".repeat(28)), 0)]) {
+      expect(() => assertValidTreasury(ok, SALE_HASH)).not.toThrow();
+    }
+    // A key with the same hash is another credential.
+    expect(() => assertValidTreasury(serializeAddressObj(pubKeyAddress(SALE_HASH), 0), SALE_HASH)).not.toThrow();
+    for (const bad of [atSale, stakedAtSale]) {
+      expect(() => assertValidTreasury(bad, SALE_HASH)).toThrow(/at the sale script/);
+    }
+    expect(() => assertValidTreasury("not an address", SALE_HASH)).toThrow(/Invalid treasury/);
+  });
+
+  it.runIf(hasBundledBlueprint())("settings-init refuses a treasury at this build's sale script, before building", async () => {
+    const atSale = serializeAddressObj(scriptAddress(saleValidator().hash), 0);
+    // Nothing is read or built: the check comes first.
+    const unused = new Proxy({}, { get: () => { throw new Error("read the chain"); } });
+    await expect(
+      launchSettings({
+        provider: unused as never,
+        wallet: unused as never,
+        network: "preview",
+        launchFee: 25_000_000n,
+        treasury: atSale,
+        saleFeeBps: 100,
+      }),
+    ).rejects.toThrow(/at the sale script/);
   });
 });

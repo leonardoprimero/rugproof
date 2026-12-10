@@ -181,6 +181,8 @@ export type ChainTxInput = {
   output_index: number;
   address?: string;
   inline_datum?: string | null;
+  /** What the spent UTxO held (Blockfrost lists it; a reader may omit it). */
+  amount?: { unit: string; quantity: string }[];
   /** A collateral input, spent only if a script fails. */
   collateral?: boolean;
   /** A reference input, read and not spent. */

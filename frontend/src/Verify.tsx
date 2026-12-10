@@ -1,10 +1,14 @@
 import { type FormEvent, useEffect, useState } from "react";
-import { type LaunchReport, verifyLaunch } from "rugproof-off-chain";
-import type { BlockfrostProvider } from "@meshsdk/core";
+import {
+  type LaunchpadProvider,
+  type LaunchReport,
+  type SaleReport,
+  verifyLaunch,
+} from "rugproof-off-chain";
 
 import type { Launchpad } from "./config";
-import { amount, date, duration, percent, share, short, tokenName } from "./format";
-import { errorMessage, Floors } from "./common";
+import { ada, amount, date, duration, percent, share, short, tokenName } from "./format";
+import { errorMessage, Floors, FloorsList } from "./common";
 
 type State =
   | { status: "idle" }
@@ -13,7 +17,7 @@ type State =
   | { status: "error"; message: string };
 
 export function Verify(props: {
-  provider: BlockfrostProvider;
+  provider: LaunchpadProvider;
   launchpad: Launchpad;
   policyId: string;
   onPolicyId: (policyId: string) => void;
@@ -69,6 +73,7 @@ export function Verify(props: {
         </button>
       </form>
       <div aria-live="polite">
+        {state.status === "checking" && <p>Reading the chain, one request at a time…</p>}
         {state.status === "error" && <p className="verdict bad">Could not check: {state.message}</p>}
         {state.status === "done" && <Report report={state.report} launchpad={props.launchpad} />}
       </div>
@@ -100,6 +105,7 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
           Yes. {amount(lock.stillLocked)} {name} ({share(lock.stillLocked, supply)} of the supply)
           stay locked and can't be sold until they vest; the last of them unlock on{" "}
           {date(lock.endTime)}.
+          {report.freeAtLaunch === 0n && " The team received no free tokens at launch."}
         </p>
       ) : (
         <p className="verdict warn">
@@ -108,10 +114,19 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
         </p>
       )}
 
+      <FloorsList floors={report.floors} />
+
       <dl className="facts">
         <dt>Token</dt>
         <dd>
           {name}, {amount(supply)} in total, all created at launch. No more can ever be created.
+        </dd>
+        <dt>Free tokens the team received at launch</dt>
+        <dd>
+          {amount(report.freeAtLaunch)}
+          {report.freeAtLaunch === 0n
+            ? ": every token went to the lock or the public sale."
+            : ` (${share(report.freeAtLaunch, supply)} of the supply)`}
         </dd>
         <dt>Locked at launch</dt>
         <dd>
@@ -141,6 +156,15 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
         </dd>
       </dl>
 
+      {report.sale === null ? (
+        <>
+          <h3>Public sale</h3>
+          <p>None: the team locked the whole supply.</p>
+        </>
+      ) : (
+        <SaleSection sale={report.sale} name={name} now={report.now} />
+      )}
+
       <h3>Where the rest of the supply went at launch</h3>
       {report.distribution.length === 0 ? (
         <p>Nowhere else: the whole supply was locked.</p>
@@ -158,6 +182,7 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
               <tr key={i}>
                 <td>
                   <code title={h.address}>{short(h.address)}</code>
+                  {report.sale?.address === h.address && " (the public sale)"}
                 </td>
                 <td>{amount(h.quantity)}</td>
                 <td>{share(h.quantity, supply)}</td>
@@ -169,10 +194,137 @@ function Report({ report, launchpad }: { report: LaunchReport; launchpad: Launch
 
       <p className="note">
         Read from the chain at {date(report.now)}. The policy id is the proof: rugproof's launch
-        rule only creates a token when its team's share is locked in the same transaction, and
-        the policy id can be recomputed from that transaction. Rugproof checks the lock; it does
-        not vouch for the project.
+        rule only creates a token when its team's share is locked and every other token is put on
+        public sale in the same transaction, and the policy id can be recomputed from that
+        transaction. Rugproof checks the lock and the sale; it does not vouch for the project.
       </p>
+    </>
+  );
+}
+
+/** One sentence on where the sale stands, for a token holder. */
+export function saleVerdict(sale: SaleReport, name: string, now: number): string {
+  const price = ada(sale.price);
+  if (sale.status === "ended") {
+    return (
+      `The team closed the sale (allowed only after ${date(sale.closeAfter)}, once its own lock ` +
+      "had fully vested) and took back the unsold tokens."
+    );
+  }
+  if (sale.status === "sold-out") {
+    return (
+      `Sold out: all ${amount(sale.forSale)} ${name} were bought at ${price} each, and the ADA ` +
+      `is locked for the team, released over ${duration(sale.proceedsDuration)} from each purchase.`
+    );
+  }
+  if (now < sale.saleStart) {
+    return `The public sale opens on ${date(sale.saleStart)}; until then nobody, the team included, can buy.`;
+  }
+  if (sale.buyableNow === 0n) {
+    return (
+      `On sale at ${price} each: ${amount(sale.sold ?? 0n)} of ${amount(sale.forSale)} sold. ` +
+      "Everything released so far is sold" +
+      (sale.nextUnitAt === null ? "." : `; more is released from ${date(sale.nextUnitAt)}.`)
+    );
+  }
+  return (
+    `On sale at ${price} each: ${amount(sale.sold ?? 0n)} of ${amount(sale.forSale)} sold, and up ` +
+    `to ${amount(sale.buyableNow ?? 0n)} can be bought in one purchase right now.`
+  );
+}
+
+function SaleSection({ sale, name, now }: { sale: SaleReport; name: string; now: number }) {
+  return (
+    <>
+      <h3>Public sale</h3>
+      <p className={`verdict ${sale.status === "ended" ? "warn" : "good"}`}>
+        {saleVerdict(sale, name, now)}
+      </p>
+      <dl className="facts">
+        <dt>Price</dt>
+        <dd>
+          {ada(sale.price)} per {name}, the same for everyone, the team included
+        </dd>
+        <dt>For sale at launch</dt>
+        <dd>
+          {amount(sale.forSale)} (selling out raises {ada(sale.price * sale.forSale)})
+        </dd>
+        {sale.sold !== null && (
+          <>
+            <dt>Sold so far</dt>
+            <dd>
+              {amount(sale.sold)} ({share(sale.sold, sale.forSale)}), raising{" "}
+              {ada(sale.raised ?? 0n)}
+            </dd>
+            <dt>Still for sale</dt>
+            <dd>{amount(sale.remaining ?? 0n)}</dd>
+          </>
+        )}
+        <dt>Opens</dt>
+        <dd>{date(sale.saleStart)}</dd>
+        <dt>Released gradually</dt>
+        <dd>
+          Over {duration(sale.saleRampMs)}, all of it by {date(sale.rampEnd)}
+          {sale.released !== null && `; ${amount(sale.released)} released so far`}
+        </dd>
+        {sale.status === "live" && (
+          <>
+            <dt>Buyable now</dt>
+            <dd>{amount(sale.buyableNow ?? 0n)} in one purchase</dd>
+            <dt>Next unit released at</dt>
+            <dd>{sale.nextUnitAt === null ? "Everything is released" : date(sale.nextUnitAt)}</dd>
+          </>
+        )}
+        <dt>Most one purchase can take</dt>
+        <dd>
+          {amount(sale.maxPerPurchase)} ({percent(sale.maxBuyBps)} of the sale)
+        </dd>
+        <dt>Where the ADA goes</dt>
+        <dd>
+          Locked for the team, released gradually over {duration(sale.proceedsDuration)} from each
+          purchase
+        </dd>
+        <dt>Sale fee</dt>
+        <dd>{percent(sale.feeBps)} of each purchase, paid on top to the launchpad</dd>
+        <dt>Team may close the sale after</dt>
+        <dd>{date(sale.closeAfter)} (and takes back what is unsold)</dd>
+      </dl>
+
+      <h4>Buyers</h4>
+      {sale.status === "ended" ? (
+        <p>The sale is closed; its purchases are not listed here.</p>
+      ) : sale.purchases.length === 0 ? (
+        <p>Nobody has bought yet.</p>
+      ) : (
+        <>
+          <p>
+            {sale.purchases.length} purchase{sale.purchases.length === 1 ? "" : "s"} by{" "}
+            {sale.buyers.length} address{sale.buyers.length === 1 ? "" : "es"}. Anyone can buy,
+            the team too, at the same price and pace; a few addresses holding most of the sale is a
+            warning sign.
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Buyer address</th>
+                <th scope="col">Bought</th>
+                <th scope="col">Share of the sale</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sale.buyers.map((b) => (
+                <tr key={b.address}>
+                  <td>
+                    <code title={b.address}>{short(b.address)}</code>
+                  </td>
+                  <td>{amount(b.quantity)}</td>
+                  <td>{share(b.quantity, sale.forSale)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
     </>
   );
 }

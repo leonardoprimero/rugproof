@@ -39,6 +39,7 @@ import {
   findMintTx,
   type PlutusJson,
   plutusKey,
+  quantityOf,
   saleValidator,
   VESTING_HASH,
 } from "./core.js";
@@ -64,6 +65,11 @@ export type SaleDatum = {
   forSale: bigint;
   /** Largest purchase per transaction, in basis points of `forSale`. */
   maxBuyBps: number;
+  /**
+   * The sale is released linearly over this many ms from `saleStart`: at any
+   * time at most the elapsed share of `forSale` can have been sold in total.
+   */
+  saleRampMs: number;
   /** No purchase before this time (POSIX ms). */
   saleStart: number;
   /** Receives the proceeds (through vesting) and may close the sale. */
@@ -90,6 +96,7 @@ export const SALE_DATUM_FIELDS = [
   "price",
   "for_sale",
   "max_buy_bps",
+  "sale_ramp_ms",
   "sale_start",
   "beneficiary",
   "proceeds_duration",
@@ -108,6 +115,7 @@ export function saleDatumToData(d: SaleDatum): Data {
     price: d.price,
     for_sale: d.forSale,
     max_buy_bps: d.maxBuyBps,
+    sale_ramp_ms: d.saleRampMs,
     sale_start: d.saleStart,
     beneficiary: credentialToData(d.beneficiary),
     proceeds_duration: d.proceedsDuration,
@@ -147,6 +155,7 @@ export function decodeSaleDatum(datumCbor: string, networkId: number): SaleDatum
     price: decodeInt(f.price, "sale datum"),
     forSale: decodeInt(f.for_sale, "sale datum"),
     maxBuyBps: decodeSafeInt(f.max_buy_bps, "sale datum"),
+    saleRampMs: decodeSafeInt(f.sale_ramp_ms, "sale datum"),
     saleStart: decodeSafeInt(f.sale_start, "sale datum"),
     beneficiary: decodeCredential(f.beneficiary),
     proceedsDuration: decodeSafeInt(f.proceeds_duration, "sale datum"),
@@ -158,7 +167,7 @@ export function decodeSaleDatum(datumCbor: string, networkId: number): SaleDatum
 
 /**
  * The sale datum a launch writes: the token, the price, the units for sale,
- * the launchpad's purchase cap, the opening time, the team lock's
+ * the launchpad's purchase cap and release ramp, the opening time, the team lock's
  * beneficiary, how long every purchase's proceeds vest, when the sale may be
  * closed, and the launchpad's sale fee and treasury from Settings.
  */
@@ -170,6 +179,8 @@ export function openSaleDatum(p: {
   forSale: bigint;
   /** The launchpad's `maxBuyBps`. */
   maxBuyBps: number;
+  /** The launchpad's `saleRampMs`. */
+  saleRampMs: number;
   /** Opening time (POSIX ms). */
   saleStart: number;
   /** The team lock's beneficiary. */
@@ -188,6 +199,7 @@ export function openSaleDatum(p: {
     price: p.price,
     forSale: p.forSale,
     maxBuyBps: p.maxBuyBps,
+    saleRampMs: p.saleRampMs,
     saleStart: p.saleStart,
     beneficiary: p.beneficiary,
     proceedsDuration: p.proceedsDuration,
@@ -282,6 +294,67 @@ export function saleFee(cost: bigint, feeBps: number): bigint {
  */
 export function maxPurchase(sale: Pick<SaleDatum, "forSale" | "maxBuyBps">): bigint {
   return (sale.forSale * BigInt(sale.maxBuyBps)) / BPS_DENOMINATOR;
+}
+
+/** How much of a sale the release ramp has let out at a time, and what is buyable then. */
+export type ReleaseState = {
+  /**
+   * Units the ramp has released by then, sold or not: `floor(forSale * (now -
+   * saleStart) / saleRampMs)`, between 0 and `forSale`.
+   */
+  released: bigint;
+  /** Units sold since the launch: `forSale - remaining`. */
+  sold: bigint;
+  /**
+   * The most one purchase may take then: what is released and not sold,
+   * capped per purchase (`maxPurchase`) and by what is left. 0 before the
+   * opening and while the ramp has released nothing new.
+   */
+  buyableNow: bigint;
+  /**
+   * When the next unit beyond those released and sold is released (POSIX
+   * ms): the first time a purchase's lower bound lets one more unit be sold.
+   * Null once the whole sale is released or sold.
+   */
+  nextUnitAt: number | null;
+};
+
+/**
+ * The release ramp of a sale with `remaining` units left, at `nowMs` (POSIX
+ * ms): the same arithmetic the `sale` validator checks, `sold_after *
+ * sale_ramp_ms <= for_sale * (now_from - sale_start)`, in BigInt so it
+ * cannot round or overflow. Pass a purchase's lower bound as the ledger shows
+ * it to the script (the POSIX time of its first valid slot) to get exactly
+ * what that purchase may take.
+ */
+export function releasedNow(
+  sale: Pick<SaleDatum, "forSale" | "maxBuyBps" | "saleRampMs" | "saleStart">,
+  remaining: bigint,
+  nowMs: number,
+): ReleaseState {
+  const { forSale } = sale;
+  const ramp = BigInt(sale.saleRampMs);
+  const start = BigInt(sale.saleStart);
+  const elapsed = BigInt(Math.floor(nowMs)) - start;
+  let released = 0n;
+  if (elapsed > 0n && ramp > 0n) {
+    released = (forSale * elapsed) / ramp;
+    if (released > forSale) released = forSale;
+  }
+  const sold = forSale - remaining;
+  let buyableNow = released - sold;
+  const cap = maxPurchase(sale);
+  if (buyableNow > cap) buyableNow = cap;
+  if (buyableNow > remaining) buyableNow = remaining;
+  if (buyableNow < 0n) buyableNow = 0n;
+  // The next unit: one more than what is released or sold, whichever is more.
+  // It is released once forSale * (t - start) >= n * ramp.
+  const next = (released > sold ? released : sold) + 1n;
+  const nextUnitAt =
+    next > forSale || forSale <= 0n || ramp <= 0n
+      ? null
+      : Number(start + (next * ramp + forSale - 1n) / forSale);
+  return { released, sold, buyableNow, nextUnitAt };
 }
 
 /**
@@ -416,7 +489,9 @@ export type BuyParams = {
   /**
    * POSIX ms the purchase is valid from: no earlier than the sale's opening
    * (`saleStart`), and no later than the chain's current time, or the node
-   * holds the transaction back. Rounded up to a slot.
+   * rejects the transaction. Rounded up to a slot. The release ramp is
+   * checked at that slot's POSIX time, as the ledger shows it to the script:
+   * the chain's current slot time releases the most.
    */
   validFrom: number;
   /**
@@ -505,18 +580,19 @@ export function purchaseSchedule(
 /**
  * Throws unless the `sale` validator would let one purchase take `amount` of
  * the `remaining` units in a transaction valid over `schedule`: a positive
- * price, a positive amount no larger than what is left, and no larger than
- * the per-purchase cap (`maxPurchase`). The schedule's own rules (opening
- * time, one day at most) are `purchaseSchedule`'s. Every amount rule of the
- * builder lives here.
+ * price, a positive amount no larger than what is left, no larger than the
+ * per-purchase cap (`maxPurchase`), and within what the release ramp has let
+ * out and is not sold yet at the schedule's lower bound (`releasedNow`, at
+ * the POSIX time of the first valid slot, as the ledger shows it to the
+ * script). The schedule's own rules (opening time, one day at most) are
+ * `purchaseSchedule`'s. Every amount rule of the builder lives here.
  */
 export function assertPurchase(
   sale: SaleDatum,
   remaining: bigint,
   amount: bigint,
-  schedule: PurchaseSchedule,
+  schedule: Pick<PurchaseSchedule, "validFrom">,
 ): void {
-  void schedule; // the amount rules do not depend on the time yet
   if (sale.price <= 0n) throw new Error("The sale has no positive price");
   if (amount <= 0n) throw new Error(`Buy a positive amount, got ${amount}`);
   if (amount > remaining) {
@@ -527,6 +603,19 @@ export function assertPurchase(
     throw new Error(
       `One purchase may take at most ${cap} units (${sale.maxBuyBps} bps of the ${sale.forSale} ` +
         `put up for sale); cannot buy ${amount}`,
+    );
+  }
+  const ramp = releasedNow(sale, remaining, schedule.validFrom);
+  if (amount > ramp.buyableNow) {
+    const next =
+      ramp.nextUnitAt === null ? "" : ` The next unit is released at ${iso(ramp.nextUnitAt)}.`;
+    throw new Error(
+      ramp.buyableNow === 0n
+        ? `Nothing is released for sale yet at ${iso(schedule.validFrom)}: the sale releases its ` +
+            `${sale.forSale} units gradually over ${sale.saleRampMs} ms from its opening, and ` +
+            `${ramp.sold} are sold.${next}`
+        : `Only ${ramp.buyableNow} units are released and unsold at ${iso(schedule.validFrom)}; ` +
+            `cannot buy ${amount}.${next}`,
     );
   }
 }
@@ -540,7 +629,9 @@ export function assertPurchase(
  * sale's proceeds duration; pay the fee to the treasury tagged with the policy
  * id; set the validity range (`purchaseSchedule`). The units bought go to the
  * payer's change. Throws for an amount the sale cannot serve, above the
- * per-purchase cap, or before the sale opens.
+ * per-purchase cap, beyond what the release ramp has let out and is unsold at
+ * the lower bound (naming when the next unit is released), or before the sale
+ * opens.
  *
  * The rules are checked against `sale`; the continuation copies the datum of
  * `saleUtxo` byte for byte.
@@ -649,30 +740,25 @@ export type MintedSale = {
 };
 
 /**
- * The sale output of `policyId`'s mint transaction: the output at the `sale`
- * script (`saleHash`, the bundled one by default) that holds the token under
- * an inline sale datum. Undefined when the policy has no single mint or the
- * mint opened no sale. It does not check that the policy is a `launch`
- * policy: run `verifyLaunch` for that.
+ * The sale output of a mint transaction (`mint`, as `findMintTx` returns
+ * it): the output at the `sale` script (`saleHash`) that holds the token
+ * under an inline sale datum, or undefined when the mint opened none. Pure: no
+ * chain read. The treasury address is decoded for `networkId`, by default the
+ * sale output's own network.
  */
-export async function findMintedSale(
-  chain: ChainReader,
-  policyId: string,
-  networkId: number,
-  saleHash: string = saleValidator().hash,
-): Promise<MintedSale | undefined> {
-  const mint = await findMintTx(chain, policyId);
-  if (!mint.found) return undefined;
+export function mintedSaleIn(
+  mint: { unit: string; mintTxHash: string; tx: ChainTxUtxos },
+  saleHash: string,
+  networkId?: number,
+): MintedSale | undefined {
   for (const [index, out] of mint.tx.outputs.entries()) {
     if (out.inline_datum === null || !out.address.startsWith("addr")) continue;
     if (deserializeAddress(out.address).scriptHash !== saleHash) continue;
-    const forSale = out.amount
-      .filter((a) => a.unit === mint.unit)
-      .reduce((sum, a) => sum + BigInt(a.quantity), 0n);
+    const forSale = quantityOf(out.amount, mint.unit);
     if (forSale === 0n) continue;
     let datum: SaleDatum;
     try {
-      datum = decodeSaleDatum(out.inline_datum, networkId);
+      datum = decodeSaleDatum(out.inline_datum, networkId ?? networkIdOf(out.address));
     } catch {
       continue;
     }
@@ -687,6 +773,24 @@ export async function findMintedSale(
     };
   }
   return undefined;
+}
+
+/**
+ * The sale output of `policyId`'s mint transaction: the output at the `sale`
+ * script (`saleHash`, the bundled one by default) that holds the token under
+ * an inline sale datum. Undefined when the policy has no single mint or the
+ * mint opened no sale. It does not check that the policy is a `launch`
+ * policy: run `verifyLaunch` for that.
+ */
+export async function findMintedSale(
+  chain: ChainReader,
+  policyId: string,
+  networkId: number,
+  saleHash: string = saleValidator().hash,
+): Promise<MintedSale | undefined> {
+  const mint = await findMintTx(chain, policyId);
+  if (!mint.found) return undefined;
+  return mintedSaleIn(mint, saleHash, networkId);
 }
 
 /**
@@ -716,19 +820,21 @@ export type ChainTxRedeemer = {
 };
 
 /**
- * Did transaction `txHash` spend its one sale-script input with `Buy`? Reads
- * the transaction's redeemers (`txs/{hash}/redeemers`) and the redeemer's
- * data (`scripts/datum/{redeemer_data_hash}/cbor`, which Blockfrost and Yaci
- * Store serve for redeemer data too). A purchase spends exactly one UTxO at
- * the sale script, so it has exactly one spend redeemer for `saleHash`, and
- * its data is `Constr 0 [amount]` with a positive amount. Throws when the
- * indexer serves neither (it cannot confirm the step), rather than guess.
+ * How many units transaction `txHash` bought from the sale, or undefined when
+ * it spent its one sale-script input with anything but `Buy`. Reads the
+ * transaction's redeemers (`txs/{hash}/redeemers`) and the redeemer's data
+ * (`scripts/datum/{redeemer_data_hash}/cbor`, which Blockfrost and Yaci Store
+ * serve for redeemer data too). A purchase spends exactly one UTxO at the
+ * sale script, so it has exactly one spend redeemer for `saleHash`, and its
+ * data is `Constr 0 [amount]` with a positive amount: the units the
+ * validator let it take. Throws when the indexer serves neither (it cannot
+ * confirm the step), rather than guess.
  */
-export async function spentWithBuy(
+export async function boughtWith(
   chain: ChainReader,
   txHash: string,
   saleHash: string,
-): Promise<boolean> {
+): Promise<bigint | undefined> {
   const read = async <T>(path: string): Promise<T> => {
     try {
       return await chain.get(path);
@@ -747,30 +853,124 @@ export async function spentWithBuy(
         `The indexer lists no sale redeemer for transaction ${txHash}, which spends a sale UTxO`,
       );
     }
-    return false;
+    return undefined;
   }
   const { cbor } = await read<{ cbor: string }>(
     `scripts/datum/${sale[0]!.redeemer_data_hash}/cbor`,
   );
   const data = deserializeDatum<PlutusJson>(cbor);
   const [amount] = data.fields ?? [];
-  return (
+  if (
     constrIndex(data) === 0 &&
     data.fields?.length === 1 &&
     amount?.int !== undefined &&
     BigInt(amount.int) > 0n
-  );
+  ) {
+    return BigInt(amount.int);
+  }
+  return undefined;
+}
+
+/**
+ * Did transaction `txHash` spend its one sale-script input with `Buy`? See
+ * `boughtWith`.
+ */
+export async function spentWithBuy(
+  chain: ChainReader,
+  txHash: string,
+  saleHash: string,
+): Promise<boolean> {
+  return (await boughtWith(chain, txHash, saleHash)) !== undefined;
+}
+
+/** One purchase from a sale, as the chain recorded it. */
+export type SalePurchase = {
+  /** The purchase transaction. */
+  txHash: string;
+  /** Units bought: the `Buy { amount }` the sale validator checked. */
+  amount: bigint;
+  /**
+   * Who received the token in the transaction, outside the sale: each
+   * address with what its outputs hold of the token less what its spent
+   * inputs held (so units a buyer already held and moved do not count),
+   * largest first. Usually one entry, the buyer, with `amount`.
+   */
+  recipients: Holding[];
+};
+
+/** Where a quantity of a token went. */
+export type Holding = { address: string; quantity: bigint };
+
+/**
+ * The purchases that lead from the sale output of the mint transaction to
+ * `utxo`, oldest first, or undefined when `utxo` does not descend from it
+ * through purchases only. Walks back from `utxo` one transaction at a time
+ * (`txs/{hash}/utxos`), at most `maxHops` times; each transaction must spend
+ * exactly one UTxO at the sale's address, with the sale's datum, and spend it
+ * with `Buy` (`boughtWith`). A purchase leaves exactly one continuation at the
+ * sale script, so that is the UTxO the walk came from. A `Close` ends the
+ * sale: whatever its transaction puts back at the sale address, even with the
+ * same datum and the same tokens, is not the sale the launch opened. Reads
+ * the chain one request at a time.
+ */
+export async function followSale(
+  chain: ChainReader,
+  utxo: UTxO,
+  minted: MintedSale,
+  maxHops = MAX_SALE_HOPS,
+): Promise<SalePurchase[] | undefined> {
+  const datum = plutusKey(deserializeDatum(minted.datumCbor));
+  const saleHash = deserializeAddress(minted.address).scriptHash;
+  const purchases: SalePurchase[] = [];
+  let ref = utxo.input;
+  for (let hop = 0; hop <= maxHops; hop++) {
+    if (ref.txHash === minted.mintTxHash) {
+      return ref.outputIndex === minted.outputIndex ? purchases.reverse() : undefined;
+    }
+    const tx: ChainTxUtxos = await chain.get(`txs/${ref.txHash}/utxos`);
+    const spent = tx.inputs.filter(
+      (i) => !i.collateral && !i.reference && i.address === minted.address,
+    );
+    if (spent.length !== 1) return undefined;
+    const [previous] = spent;
+    if (
+      previous!.inline_datum !== undefined &&
+      (previous!.inline_datum === null ||
+        plutusKey(deserializeDatum(previous!.inline_datum)) !== datum)
+    ) {
+      return undefined;
+    }
+    const amount = await boughtWith(chain, ref.txHash, saleHash);
+    if (amount === undefined) return undefined;
+    purchases.push({ txHash: ref.txHash, amount, recipients: receivedIn(tx, minted) });
+    ref = { txHash: previous!.tx_hash, outputIndex: previous!.output_index };
+  }
+  return undefined;
+}
+
+/**
+ * Who received the sale's token in transaction `tx`, outside the sale: per
+ * address, its outputs' units less its spent inputs' units (when the indexer
+ * lists what inputs held), positive only, largest first.
+ */
+function receivedIn(tx: ChainTxUtxos, minted: MintedSale): Holding[] {
+  const net = new Map<string, bigint>();
+  const add = (address: string, quantity: bigint) =>
+    net.set(address, (net.get(address) ?? 0n) + quantity);
+  for (const o of tx.outputs) add(o.address, quantityOf(o.amount, minted.unit));
+  for (const i of tx.inputs) {
+    if (i.collateral || i.reference || i.address === undefined || i.amount === undefined) continue;
+    add(i.address, -quantityOf(i.amount, minted.unit));
+  }
+  return [...net.entries()]
+    .filter(([address, quantity]) => address !== minted.address && quantity > 0n)
+    .map(([address, quantity]) => ({ address, quantity }))
+    .sort((a, b) => (b.quantity > a.quantity ? 1 : b.quantity < a.quantity ? -1 : 0));
 }
 
 /**
  * Does `utxo` descend from the sale output of the mint transaction, through
- * purchases only? Walks back from `utxo` one transaction at a time
- * (`txs/{hash}/utxos`), at most `maxHops` times; each transaction must spend
- * exactly one UTxO at the sale's address, with the sale's datum, and spend it
- * with `Buy` (`spentWithBuy`). A purchase leaves exactly one continuation at
- * the sale script, so that is the UTxO the walk came from. A `Close` ends the
- * sale: whatever its transaction puts back at the sale address, even with the
- * same datum and the same tokens, is not the sale the launch opened.
+ * purchases only? See `followSale`.
  */
 export async function descendsFromMint(
   chain: ChainReader,
@@ -778,28 +978,17 @@ export async function descendsFromMint(
   minted: MintedSale,
   maxHops = MAX_SALE_HOPS,
 ): Promise<boolean> {
-  const datum = plutusKey(deserializeDatum(minted.datumCbor));
-  const saleHash = deserializeAddress(minted.address).scriptHash;
-  let ref = utxo.input;
-  for (let hop = 0; hop <= maxHops; hop++) {
-    if (ref.txHash === minted.mintTxHash) return ref.outputIndex === minted.outputIndex;
-    const tx: ChainTxUtxos = await chain.get(`txs/${ref.txHash}/utxos`);
-    const spent = tx.inputs.filter(
-      (i) => !i.collateral && !i.reference && i.address === minted.address,
-    );
-    if (spent.length !== 1) return false;
-    const [previous] = spent;
-    if (
-      previous!.inline_datum !== undefined &&
-      (previous!.inline_datum === null ||
-        plutusKey(deserializeDatum(previous!.inline_datum)) !== datum)
-    ) {
-      return false;
-    }
-    if (!(await spentWithBuy(chain, ref.txHash, saleHash))) return false;
-    ref = { txHash: previous!.tx_hash, outputIndex: previous!.output_index };
-  }
-  return false;
+  return (await followSale(chain, utxo, minted, maxHops)) !== undefined;
+}
+
+/** Candidates for the genuine sale: same address and datum, most units first. */
+function candidatesIn(utxos: UTxO[], minted: MintedSale): UTxO[] {
+  return utxos
+    .filter((u) => u.output.address === minted.address && sameDatum(u, minted.datumCbor))
+    .sort((a, b) => {
+      const diff = held(b, minted.unit) - held(a, minted.unit);
+      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
+    });
 }
 
 /**
@@ -818,16 +1007,41 @@ export async function findSaleUtxos(
   maxHops = MAX_SALE_HOPS,
 ): Promise<UTxO[]> {
   const utxos = await chain.fetchAddressUTxOs(minted.address, minted.unit);
-  const candidates = utxos
-    .filter((u) => u.output.address === minted.address && sameDatum(u, minted.datumCbor))
-    .sort((a, b) => {
-      const diff = held(b, minted.unit) - held(a, minted.unit);
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
-    });
-  for (const candidate of candidates) {
+  for (const candidate of candidatesIn(utxos, minted)) {
     if (await descendsFromMint(chain, candidate, minted, maxHops)) return [candidate];
   }
   return [];
+}
+
+/**
+ * Where the genuine sale `minted` stands now: "live" with units left (its
+ * UTxO and every purchase so far), "sold-out" (its last continuation, holding
+ * no unit, and every purchase), or "ended" when no UTxO at its address
+ * descends from the mint through purchases: the beneficiary closed it (or
+ * the indexer has not caught up). A sold-out sale is looked for among all
+ * the UTxOs at the sale address, since it no longer holds the token. Reads the
+ * chain one request at a time.
+ */
+export async function traceSale(
+  chain: ChainReader,
+  minted: MintedSale,
+  maxHops = MAX_SALE_HOPS,
+): Promise<
+  | { status: "live" | "sold-out"; utxo: UTxO; purchases: SalePurchase[] }
+  | { status: "ended" }
+> {
+  const live = await chain.fetchAddressUTxOs(minted.address, minted.unit);
+  for (const candidate of candidatesIn(live, minted)) {
+    const purchases = await followSale(chain, candidate, minted, maxHops);
+    if (purchases !== undefined) return { status: "live", utxo: candidate, purchases };
+  }
+  const all = await chain.fetchAddressUTxOs(minted.address);
+  const empty = candidatesIn(all, minted).filter((u) => held(u, minted.unit) === 0n);
+  for (const candidate of empty) {
+    const purchases = await followSale(chain, candidate, minted, maxHops);
+    if (purchases !== undefined) return { status: "sold-out", utxo: candidate, purchases };
+  }
+  return { status: "ended" };
 }
 
 /**

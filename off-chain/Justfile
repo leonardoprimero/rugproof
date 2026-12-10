@@ -38,12 +38,16 @@ dev: _install
 # launch policy takes them. Every token launched through it locks at least
 # <bps> basis points of its supply for at least <vesting_ms>, and puts the
 # rest on sale at a price that raises at least <min_raise> lovelace if it
-# sells out, opening at least <sale_delay_ms> after the launch, in purchases
-# of at most <max_buy_bps> basis points of the sale (1..10000); every
-# purchase's ada vests for the team for at least <vesting_ms>. <delay> is the
-# minimum ms between proposing a Settings change and applying it.
-settings-init fee treasury sale_fee_bps bps vesting_ms min_raise sale_delay_ms max_buy_bps delay="0": _install
-    npx tsx src/cli.ts settings-init {{fee}} {{treasury}} {{sale_fee_bps}} {{bps}} {{vesting_ms}} {{min_raise}} {{sale_delay_ms}} {{max_buy_bps}} {{delay}}
+# sells out (> 0), opening at least <sale_delay_ms> after the launch (> 0), in
+# purchases of at most <max_buy_bps> basis points of the sale (1..10000),
+# released linearly over <sale_ramp_ms> from the opening (> 0); every
+# purchase's ada vests for the team for at least <vesting_ms>. The treasury
+# must not be the sale script. <delay> is the minimum ms between proposing a
+# Settings change and applying it. On preprod and mainnet, floors below a day
+# of vesting, a day of ramp, a 5 minute delay or a 100 ADA raise are refused
+# (they are immutable) unless you add --allow-weak-floors; a devnet takes any.
+settings-init fee treasury sale_fee_bps bps vesting_ms min_raise sale_delay_ms max_buy_bps sale_ramp_ms delay="0" *flags: _install
+    npx tsx src/cli.ts settings-init {{fee}} {{treasury}} {{sale_fee_bps}} {{bps}} {{vesting_ms}} {{min_raise}} {{sale_delay_ms}} {{max_buy_bps}} {{sale_ramp_ms}} {{delay}} {{flags}}
 
 # Pause the launchpad: propose pause_protocol = true, then apply it.
 pause: _install
@@ -73,7 +77,9 @@ claim txhash: _install
 
 # Buy <amount> units of the token <policy_id> from its public sale, after
 # checking it is a launch of this launchpad. Refused before the sale opens
-# (the message names the opening time) and above the per-purchase cap. You pay
+# (the message names the opening time), above the per-purchase cap, and beyond
+# what the release ramp has let out so far (the message names when the next
+# unit is released). You pay
 # the price into the team's vesting, where it vests from your purchase, and
 # the sale fee to the treasury, and receive the units.
 buy policy_id amount: _install

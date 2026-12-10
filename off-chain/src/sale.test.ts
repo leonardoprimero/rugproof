@@ -51,6 +51,7 @@ import {
   proceedsLockDatum,
   proceedsTotal,
   purchaseSchedule,
+  releasedNow,
   SALE_DATUM_FIELDS,
   type SaleDatum,
   saleAddress,
@@ -85,15 +86,24 @@ const NOW = SALE_START + 60_000;
 const LOCK_START = NOW + BUY_TTL_MS;
 const DURATION = 600_000;
 const CLOSE_AFTER = SALE_START + 3_600_000;
+/**
+ * The sale is released over two minutes: 400,000 units (the cap) a minute in,
+ * at `NOW`, and all 800,000 at `SALE_START + RAMP`.
+ */
+const RAMP = 120_000;
 const COINS_PER_UTXO_SIZE = DEFAULT_PROTOCOL_PARAMETERS.coinsPerUtxoSize;
 
-/** 800,000 units on sale at 1,500 lovelace, at most half of them per purchase. */
+/**
+ * 800,000 units on sale at 1,500 lovelace, at most half of them per purchase,
+ * released over `RAMP`.
+ */
 const SALE: SaleDatum = {
   policyId: POLICY,
   assetName: NAME,
   price: 1_500n,
   forSale: 800_000n,
   maxBuyBps: 5_000,
+  saleRampMs: RAMP,
   saleStart: SALE_START,
   beneficiary: { kind: "key", hash: TEAM_KEY },
   proceedsDuration: DURATION,
@@ -191,8 +201,8 @@ function proceedsPart(total: bigint, datum = proceedsLockDatum(SALE, total, LOCK
 
 describe("Sale datum and redeemers", () => {
   it("encodes SaleDatum as the on-chain type", () => {
-    // Constr 0 [policy, name, 1500, 800000, 5000, sale_start, Key(aa..),
-    //   600000, close_after, 100, Address { Key(bb..), None }]
+    // Constr 0 [policy, name, 1500, 800000, 5000, 120000, sale_start,
+    //   Key(aa..), 600000, close_after, 100, Address { Key(bb..), None }]
     expect(saleDatumCbor()).toBe(
       "d8799f" +
         `581c${POLICY}` + // policy_id
@@ -200,6 +210,7 @@ describe("Sale datum and redeemers", () => {
         "1905dc" + // price: 1_500
         "1a000c3500" + // for_sale: 800_000
         "191388" + // max_buy_bps: 5_000
+        "1a0001d4c0" + // sale_ramp_ms: 120_000
         "1b000001a3185c5000" + // sale_start: 1_800_000_000_000
         `d8799f581c${TEAM_KEY}ff` + // beneficiary: VerificationKey
         "1a000927c0" + // proceeds_duration: 600_000
@@ -222,6 +233,7 @@ describe("Sale datum and redeemers", () => {
         price: 10n ** 15n,
         forSale: 10n ** 18n,
         maxBuyBps: 1,
+        saleRampMs: 1,
       },
     ],
   ])("round-trips %s", (_, sale) => {
@@ -231,6 +243,26 @@ describe("Sale datum and redeemers", () => {
   it("refuses data of another shape", () => {
     const vesting = serializeData(vestingDatumToData(proceedsLockDatum(SALE, 1n, LOCK_START)), "Mesh");
     expect(() => decodeSaleDatum(vesting, 0)).toThrow(/sale datum/);
+  });
+
+  it("refuses the datum of the sale validator before the ramp (11 fields)", () => {
+    const fields = SALE_DATUM_FIELDS.filter((f) => f !== "sale_ramp_ms");
+    expect(fields).toHaveLength(11);
+    const { saleRampMs: _, ...rest } = SALE;
+    const eleven = mConStr0([
+      rest.policyId,
+      rest.assetName,
+      rest.price,
+      rest.forSale,
+      rest.maxBuyBps,
+      rest.saleStart,
+      { alternative: 0, fields: [TEAM_KEY] },
+      rest.proceedsDuration,
+      rest.closeAfter,
+      rest.feeBps,
+      { alternative: 0, fields: [{ alternative: 0, fields: [TREASURY_KEY] }, { alternative: 1, fields: [] }] },
+    ]);
+    expect(() => decodeSaleDatum(serializeData(eleven, "Mesh"), 0)).toThrow(/sale datum/);
   });
 
   it("refuses the datum of the first sale validator (8 fields)", () => {
@@ -301,6 +333,70 @@ describe("Sale amounts", () => {
     expect(isProceedsLockDatum(proceedsLockDatum(SALE, 7n, LOCK_START + 86_400_000), SALE)).toBe(true);
     expect(isProceedsLockDatum({ ...datum, endTime: datum.endTime - 1 }, SALE)).toBe(false);
     expect(isProceedsLockDatum({ ...datum, locker: { kind: "key", hash: BUYER_KEY } }, SALE)).toBe(false);
+  });
+});
+
+describe("Release ramp", () => {
+  /** 3 units over 10 ms, from time 0, no cap: units at 4, 7 and 10 ms. */
+  const TINY = { forSale: 3n, maxBuyBps: 10_000, saleRampMs: 10, saleStart: 0 };
+
+  it("releases nothing before or at the opening", () => {
+    expect(releasedNow(TINY, 3n, -5)).toEqual({ released: 0n, sold: 0n, buyableNow: 0n, nextUnitAt: 4 });
+    expect(releasedNow(TINY, 3n, 0)).toEqual({ released: 0n, sold: 0n, buyableNow: 0n, nextUnitAt: 4 });
+    expect(releasedNow(TINY, 3n, 3)).toEqual({ released: 0n, sold: 0n, buyableNow: 0n, nextUnitAt: 4 });
+  });
+
+  it("releases the first unit at ceil(ramp / for_sale), and each next one as the ramp goes", () => {
+    expect(releasedNow(TINY, 3n, 4)).toEqual({ released: 1n, sold: 0n, buyableNow: 1n, nextUnitAt: 7 });
+    expect(releasedNow(TINY, 3n, 6)).toEqual({ released: 1n, sold: 0n, buyableNow: 1n, nextUnitAt: 7 });
+    expect(releasedNow(TINY, 3n, 7)).toEqual({ released: 2n, sold: 0n, buyableNow: 2n, nextUnitAt: 10 });
+    // Agrees with the validator's check at every millisecond:
+    // sold_after * ramp <= for_sale * elapsed.
+    for (let t = 0; t <= 12; t++) {
+      const { released } = releasedNow(TINY, 3n, t);
+      expect(released * 10n <= 3n * BigInt(t)).toBe(true);
+      if (released < 3n) expect((released + 1n) * 10n <= 3n * BigInt(t)).toBe(false);
+    }
+  });
+
+  it("releases the whole sale exactly at the end of the ramp, and no more after it", () => {
+    expect(releasedNow(TINY, 3n, 9)).toMatchObject({ released: 2n, nextUnitAt: 10 });
+    expect(releasedNow(TINY, 3n, 10)).toEqual({ released: 3n, sold: 0n, buyableNow: 3n, nextUnitAt: null });
+    expect(releasedNow(TINY, 3n, 10_000)).toEqual({ released: 3n, sold: 0n, buyableNow: 3n, nextUnitAt: null });
+    expect(releasedNow(SALE, 800_000n, SALE_START + RAMP - 1).released).toBe(799_993n);
+    expect(releasedNow(SALE, 800_000n, SALE_START + RAMP).released).toBe(800_000n);
+  });
+
+  it("subtracts what is sold, caps a purchase, and never goes below zero", () => {
+    // Two of three sold at 7 ms: nothing to buy until the third at 10 ms.
+    expect(releasedNow(TINY, 1n, 7)).toEqual({ released: 2n, sold: 2n, buyableNow: 0n, nextUnitAt: 10 });
+    expect(releasedNow(TINY, 1n, 10)).toEqual({ released: 3n, sold: 2n, buyableNow: 1n, nextUnitAt: null });
+    // Sold out.
+    expect(releasedNow(TINY, 0n, 10)).toEqual({ released: 3n, sold: 3n, buyableNow: 0n, nextUnitAt: null });
+    // The cap: at the end of the ramp, 800,000 are out but one purchase takes 400,000.
+    expect(releasedNow(SALE, 800_000n, SALE_START + RAMP).buyableNow).toBe(400_000n);
+    // ...and with 500,000 sold, the last 300,000.
+    expect(releasedNow(SALE, 300_000n, SALE_START + RAMP)).toEqual({
+      released: 800_000n,
+      sold: 500_000n,
+      buyableNow: 300_000n,
+      nextUnitAt: null,
+    });
+    // A minute in, exactly the cap is out.
+    expect(releasedNow(SALE, 800_000n, NOW)).toEqual({
+      released: 400_000n,
+      sold: 0n,
+      buyableNow: 400_000n,
+      nextUnitAt: NOW + 1,
+    });
+  });
+
+  it("computes with big integers, without rounding or overflow", () => {
+    const big = { forSale: 10n ** 30n, maxBuyBps: 10_000, saleRampMs: 7, saleStart: 0 };
+    expect(releasedNow(big, 10n ** 30n, 1).released).toBe(10n ** 30n / 7n);
+    // One more unit than floor(10^30 / 7) needs a little more than 1 ms.
+    expect(releasedNow(big, 10n ** 30n, 1).nextUnitAt).toBe(2);
+    expect(releasedNow(big, 10n ** 30n, 7).released).toBe(10n ** 30n);
   });
 });
 
@@ -435,9 +531,10 @@ describe.runIf(bundled)("Buy transaction (offline evaluation)", () => {
     expect(bought).toBe(300_000n);
   });
 
-  it("is accepted at the cap, at the opening, and with a one-day validity range", async () => {
+  it("is accepted at the cap, at the first released slot, and with a one-day validity range", async () => {
     await expect(build(buy(maxPurchase(SALE)).parts)).resolves.toBeDefined();
-    await expect(build(buy(1n, { validFrom: SALE_START }).parts)).resolves.toBeDefined();
+    // A second after the opening (the first slot after it), 6,666 units are out.
+    await expect(build(buy(6_666n, { validFrom: SALE_START + 1_000 }).parts)).resolves.toBeDefined();
     const day = buy(1_000n, { validUntil: NOW + MAX_BUY_VALIDITY_MS });
     expect(day.schedule.startTime).toBe(NOW + MAX_BUY_VALIDITY_MS);
     await expect(build(day.parts)).resolves.toBeDefined();
@@ -465,8 +562,12 @@ describe.runIf(bundled)("Buy transaction (offline evaluation)", () => {
     expect(built.outputs.find((o) => o.address === TREASURY)).toBeUndefined();
   });
 
-  it("sells out: the continuation keeps the ada and no token entry", async () => {
-    const { parts } = buy(300_000n, { saleUtxo: saleUtxo(SALE_ADDRESS(), SALE, "300000") });
+  it("sells out at the end of the ramp: the continuation keeps the ada and no token entry", async () => {
+    // 500,000 sold; the last 300,000 are released at the end of the ramp.
+    const { parts } = buy(300_000n, {
+      saleUtxo: saleUtxo(SALE_ADDRESS(), SALE, "300000"),
+      validFrom: SALE_START + RAMP,
+    });
     const built = await build(parts);
     expect(built.outputs.find((o) => o.address === SALE_ADDRESS())?.value).toEqual({
       lovelace: 2_000_000n,
@@ -503,6 +604,28 @@ describe.runIf(bundled)("Buy transaction (offline evaluation)", () => {
     expect(() => buy(1_000n, { validFrom: SALE_START - 1_000 })).toThrow(
       `The sale opens at ${new Date(SALE_START).toISOString()}`,
     );
+  });
+
+  it("refuses a purchase at the opening, when nothing is released, naming the next release", () => {
+    expect(() => buy(1n, { validFrom: SALE_START })).toThrow(
+      `Nothing is released for sale yet at ${new Date(SALE_START).toISOString()}`,
+    );
+    // The first unit is out ceil(120,000 / 800,000) = 1 ms after the opening.
+    expect(() => buy(1n, { validFrom: SALE_START })).toThrow(
+      `The next unit is released at ${new Date(SALE_START + 1).toISOString()}`,
+    );
+  });
+
+  it("refuses a purchase beyond what is released and unsold, naming the next release", () => {
+    // A second in: 6,666 released; the 6,667th at ceil(6,667 * 120,000 / 800,000) ms.
+    expect(() => buy(6_667n, { validFrom: SALE_START + 1_000 })).toThrow(
+      `Only 6666 units are released and unsold at ${new Date(SALE_START + 1_000).toISOString()}; ` +
+        `cannot buy 6667. The next unit is released at ${new Date(SALE_START + 1_001).toISOString()}.`,
+    );
+    // With 6,666 already sold, nothing is left to buy until then.
+    expect(() =>
+      buy(1n, { saleUtxo: saleUtxo(SALE_ADDRESS(), SALE, "793334"), validFrom: SALE_START + 1_000 }),
+    ).toThrow(/Nothing is released for sale yet[\s\S]*6666 are sold/);
   });
 
   it("refuses a purchase valid for more than a day", () => {
@@ -643,7 +766,8 @@ describe.runIf(bundled)("Buy transaction (offline evaluation)", () => {
   it("is rejected by the validator above the cap", async () => {
     // Built against looser terms than the UTxO's datum: the datum caps a
     // purchase at 400,000 units.
-    const { parts } = buy(400_001n, { sale: { ...SALE, maxBuyBps: 10_000 } });
+    // A second later than NOW, so the ramp has released more than that.
+    const { parts } = buy(400_001n, { sale: { ...SALE, maxBuyBps: 10_000 }, validFrom: NOW + 1_000 });
     await expect(build(parts)).rejects.toMatchObject({ code: "EVALUATION_FAILED" });
   });
 
@@ -654,7 +778,29 @@ describe.runIf(bundled)("Buy transaction (offline evaluation)", () => {
       validFrom: SALE_START - 1_000,
     });
     await expect(build(parts)).rejects.toMatchObject({ code: "EVALUATION_FAILED" });
-    await expect(build(buy(1_000n, { validFrom: SALE_START }).parts)).resolves.toBeDefined();
+    await expect(build(buy(1_000n, { validFrom: SALE_START + 1_000 }).parts)).resolves.toBeDefined();
+  });
+
+  it("is rejected by the validator beyond what the ramp has released", async () => {
+    // Built against a ramp of 1 ms (everything released): a second after the
+    // opening the datum's ramp has released 6,666 units, not 6,667.
+    const from = SALE_START + 1_000;
+    const loose = buy(6_667n, { sale: { ...SALE, saleRampMs: 1 }, validFrom: from });
+    await expect(build(loose.parts)).rejects.toMatchObject({ code: "EVALUATION_FAILED" });
+    await expect(build(buy(6_666n, { validFrom: from }).parts)).resolves.toBeDefined();
+    // Counting what was sold before: with 6,000 sold, 666 more, not 667.
+    const left = saleUtxo(SALE_ADDRESS(), SALE, "794000");
+    const over = buy(667n, { saleUtxo: left, sale: { ...SALE, saleRampMs: 1 }, validFrom: from });
+    await expect(build(over.parts)).rejects.toMatchObject({ code: "EVALUATION_FAILED" });
+    await expect(build(buy(666n, { saleUtxo: left, validFrom: from }).parts)).resolves.toBeDefined();
+  });
+
+  it("checks the ramp at the lower bound's slot time, as the ledger shows it to the script", async () => {
+    // 400 ms after the opening rounds up to the next slot, a second in: the
+    // builder allows what that slot releases, and the validator agrees.
+    const { parts, schedule } = buy(6_666n, { validFrom: SALE_START + 400 });
+    expect(schedule.validFrom).toBe(SALE_START + 1_000);
+    await expect(build(parts)).resolves.toBeDefined();
   });
 });
 

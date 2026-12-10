@@ -2,7 +2,7 @@
   "name": "rugproof-frontend",
   "version": "0.0.0",
   "private": true,
-  "description": "rugproof web app: verify a token's team lock, launch a token, claim a vested lock (preprod)",
+  "description": "rugproof web app: verify a token's team lock and sale, launch a token, buy from a sale, claim vested tokens and proceeds (preprod)",
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",

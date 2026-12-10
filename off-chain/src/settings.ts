@@ -29,7 +29,7 @@ import {
   settingsTypedScript,
 } from "@contracts-library/meshjs";
 
-import { constrIndex, type PlutusJson } from "./core.js";
+import { constrIndex, hasBundledBlueprint, type PlutusJson, saleValidator } from "./core.js";
 
 // Version note: @contracts-library/meshjs (package.json) ships the Settings
 // validator that the on-chain code reads through contracts-library-aiken
@@ -122,6 +122,29 @@ export function assertValidSaleFee(saleFeeBps: number): void {
   if (!(Number.isSafeInteger(saleFeeBps) && saleFeeBps >= 0 && saleFeeBps <= 10_000)) {
     throw new Error(
       `Invalid sale fee: need a whole number of basis points from 0 to 10000, got ${saleFeeBps}`,
+    );
+  }
+}
+
+/**
+ * Throws when `treasury` is not a Shelley address or its payment credential
+ * is the `sale` script (`saleHash`): every purchase's fee output would then be
+ * a second output at the sale script, which the `sale` validator rejects, so
+ * no sale could sell until closed. The `launch` policy refuses to launch
+ * against such a treasury.
+ */
+export function assertValidTreasury(treasury: string, saleHash: string): void {
+  let scriptHash: string;
+  try {
+    scriptHash = deserializeAddress(treasury).scriptHash;
+  } catch {
+    throw new Error(`Invalid treasury: not a Shelley address, got "${treasury}"`);
+  }
+  if (scriptHash === saleHash) {
+    throw new Error(
+      `Invalid treasury: ${treasury} is at the sale script (${saleHash}). Every purchase's fee ` +
+        "would then be a second sale-script output, which the sale validator rejects, and the " +
+        "launch policy refuses it. Use an address the sale script does not control.",
     );
   }
 }
@@ -283,7 +306,10 @@ export type SettingsInput = {
  * Build the transaction that launches a new Settings instance owned by the
  * wallet's key: it spends a wallet UTxO as the one-shot seed, mints the settings
  * NFT and locks it with the launch fee, the treasury, the sale fee and
- * `pause_protocol = false`. Throws for a sale fee `assertValidSaleFee` refuses. Returns the built, UNSIGNED transaction (`await built.sign()` then
+ * `pause_protocol = false`. Throws for a sale fee `assertValidSaleFee` refuses,
+ * and for a treasury at the sale script (`assertValidTreasury`; `saleHash`
+ * defaults to this build's sale validator, checked whenever a blueprint is
+ * bundled). Returns the built, UNSIGNED transaction (`await built.sign()` then
  * `await built.submit()`) and the deployment to persist once it is submitted.
  */
 export async function launchSettings(
@@ -292,9 +318,13 @@ export async function launchSettings(
     treasury: string;
     saleFeeBps: number;
     applyDelay?: number;
+    /** The `sale` validator hash the treasury must not be at. */
+    saleHash?: string;
   },
 ): Promise<{ built: BuiltTx; deployment: SettingsDeployment }> {
   assertValidSaleFee(input.saleFeeBps);
+  const saleHash = input.saleHash ?? (hasBundledBlueprint() ? saleValidator().hash : undefined);
+  if (saleHash !== undefined) assertValidTreasury(input.treasury, saleHash);
   const builder = new TxBuilder({ network: input.network, provider: input.provider });
   const { utxos, changeAddress } = await builder.readPayer(input.wallet);
   const seed = utxos[0];

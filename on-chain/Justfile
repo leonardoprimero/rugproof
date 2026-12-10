@@ -5,7 +5,7 @@
 # validator it locks into are not built here: they ship precompiled in
 # @contracts-library/meshjs. Deploy and update Settings from the off-chain
 # component (from the project root):
-#   just -f off-chain/Justfile settings-init <fee> <treasury> <bps> <vesting_ms>
+#   just -f off-chain/Justfile settings-init <fee> <treasury> <sale_fee_bps> <bps> <vesting_ms> <min_raise> <sale_delay_ms> <max_buy_bps> <sale_ramp_ms> [delay]
 #   just -f off-chain/Justfile pause
 #   just -f off-chain/Justfile unpause
 

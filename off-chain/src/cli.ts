@@ -2,6 +2,7 @@ import { deserializeAddress } from "@meshsdk/core";
 import { vestedQuantity } from "@contracts-library/meshjs";
 
 import {
+  assertDeployableFloors,
   assertValidFloors,
   decodeVestingDatum,
   hasBundledBlueprint,
@@ -22,7 +23,7 @@ import {
   waitUntil,
 } from "./node.js";
 import { saleUnit } from "./sale.js";
-import { assertValidSaleFee, chainTime, launchSettings } from "./settings.js";
+import { assertValidSaleFee, assertValidTreasury, chainTime, launchSettings } from "./settings.js";
 import { verifyLaunch } from "./verify.js";
 
 // Runnable entry point for `just dev` / `npm start` and the launchpad commands.
@@ -32,7 +33,7 @@ import { verifyLaunch } from "./verify.js";
 // "pre" hooks call scripts/bundle-blueprint.mjs).
 //
 //   npm start                                   # status: blueprint + env + settings
-//   npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps> [applyDelayMs]
+//   npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps> <saleRampMs> [applyDelayMs] [--allow-weak-floors]
 //   npx tsx src/cli.ts pause | unpause           # propose + apply the pause flag
 //   npx tsx src/cli.ts launch <tokenName> <supply> <locked> <vestingMs> <price>
 //   npx tsx src/cli.ts claim <txHash>            # claim what a lock has vested
@@ -62,7 +63,7 @@ async function printStatus(): Promise<void> {
   if (deployment === null) {
     console.log("Environment ready. No launchpad yet; deploy one with:");
     console.log(
-      "  npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps>",
+      "  npx tsx src/cli.ts settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps> <saleRampMs>",
     );
     return;
   }
@@ -72,7 +73,8 @@ async function printStatus(): Promise<void> {
   );
   console.log(
     `  sale: raises >= ${floors.minRaise} lovelace if sold out, opens >= ${floors.minSaleDelayMs} ms ` +
-      `after the launch, <= ${floors.maxBuyBps} bps of it per purchase`,
+      `after the launch, <= ${floors.maxBuyBps} bps of it per purchase, released over ` +
+      `${floors.saleRampMs} ms`,
   );
   const { settings } = await createLaunchpadFromEnv({ env: env.env, deployment });
   try {
@@ -173,7 +175,8 @@ async function settingsInit(
   console.log(
     `  floors: ${floors.minLockedBps} bps locked for ${floors.minVestingMs} ms; ` +
       `sale raising >= ${floors.minRaise} lovelace, opening >= ${floors.minSaleDelayMs} ms ` +
-      `after launch, <= ${floors.maxBuyBps} bps per purchase; saved to ${DEPLOYMENT_FILE}.`,
+      `after launch, <= ${floors.maxBuyBps} bps per purchase, released over ${floors.saleRampMs} ms; ` +
+      `saved to ${DEPLOYMENT_FILE}.`,
   );
 }
 
@@ -248,8 +251,11 @@ async function launch(
     const sale = await launchpad.getSaleUtxo(txHash);
     console.log(`  on sale: ${supply - locked} at ${price} lovelace each`);
     if (sale !== undefined) {
-      const { saleStart, closeAfter, maxBuyBps } = sale.datum;
+      const { saleStart, closeAfter, maxBuyBps, saleRampMs } = sale.datum;
       console.log(`  opens: ${new Date(saleStart).toISOString()}, at most ${maxBuyBps} bps per purchase`);
+      console.log(
+        `  released gradually until: ${new Date(saleStart + saleRampMs).toISOString()} (${saleRampMs} ms ramp)`,
+      );
       console.log(`  closable by you after: ${new Date(closeAfter).toISOString()}`);
     }
   }
@@ -354,6 +360,9 @@ async function close(policyId: string): Promise<void> {
   console.log(`  tx: ${built.txHash}`);
 }
 
+/** Lets `settings-init` deploy floors below `MIN_PUBLIC_FLOORS` on preprod or mainnet. */
+const ALLOW_WEAK_FLOORS = "--allow-weak-floors";
+
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
 
@@ -363,9 +372,13 @@ async function main(): Promise<void> {
       await printStatus();
       break;
     case "settings-init": {
-      if (args.length < 8) {
+      // The flag may come anywhere (the Justfile passes it after the delay).
+      const allowWeak = args.includes(ALLOW_WEAK_FLOORS);
+      const positional = args.filter((a) => a !== ALLOW_WEAK_FLOORS);
+      args.splice(0, args.length, ...positional);
+      if (args.length < 9) {
         throw new Error(
-          "usage: settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps> [applyDelayMs]",
+          `usage: settings-init <launchFee> <treasury> <saleFeeBps> <minLockedBps> <minVestingMs> <minRaise> <minSaleDelayMs> <maxBuyBps> <saleRampMs> [applyDelayMs] [${ALLOW_WEAK_FLOORS}]`,
         );
       }
       const saleFeeBps = safeNumber("saleFeeBps", args[2]);
@@ -376,16 +389,26 @@ async function main(): Promise<void> {
         minRaise: safeNumber("minRaise", args[5]),
         minSaleDelayMs: safeNumber("minSaleDelayMs", args[6]),
         maxBuyBps: safeNumber("maxBuyBps", args[7]),
+        saleRampMs: safeNumber("saleRampMs", args[8]),
       };
       // Refuse values no launch could use before paying to deploy them.
       assertValidSaleFee(saleFeeBps);
       assertValidFloors(floors);
+      assertValidTreasury(args[1]!, saleValidator().hash);
+      // On preprod or mainnet, refuse floors too weak to mean anything
+      // (they are immutable), unless explicitly allowed. A devnet takes any.
+      const env = requireEnv();
+      assertDeployableFloors(
+        floors,
+        { network: env.network, devnet: env.provider.kind === "yaci" },
+        allowWeak,
+      );
       await settingsInit(
         wholeNumber("launchFee", args[0]),
         args[1]!,
         saleFeeBps,
         floors,
-        safeNumber("applyDelayMs", args[8] ?? "0"),
+        safeNumber("applyDelayMs", args[9] ?? "0"),
       );
       break;
     }
